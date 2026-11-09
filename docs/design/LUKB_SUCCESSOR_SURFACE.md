@@ -1048,3 +1048,45 @@ measured, and the answer moves `rec`'s priority.
 [`adsmt-ir`]: ../../adsmt-ir
 [`adsmt_emit_system`]: ../../../.claude/projects/-home-ybi-AD1/memory/adsmt_emit_system.md
 [`asp_linter_design`]: ../../../.claude/projects/-home-ybi-AD1/memory/asp_linter_design.md
+
+## 12. Theorem-package and type-relation items — grammar (LANDED 2026-11-09, grammar only)
+
+The parser is now a **PEG** (the `peg` crate, 0.8.6, over the hand-written
+lexer's tokens; owner preference: PEG unless there is a special reason). The
+previous recursive-descent parser is kept compiled for tests only
+(`parser_rd.rs`) as the differential oracle: identical ASTs on all 217 corpus
+files, and identical accept/reject on sampled token prefixes of them.
+
+New hard keywords (owner decision 2026-11-09; zero bare uses of any of them in
+the 217-file corpus): `def theorem import as relation instance overlap where`.
+An identifier spelled like one is written in backticks; the printer does this.
+
+```
+item ::= …existing…
+       | "theorem" NAME ":" block                 # must be DISCHARGED, never assumed
+       | "import" path ["as" NAME | "{" NAME ("," NAME)* "}"]
+       | "relation" NAME "(" NAME,* ")" ("|" NAME,+ "->" NAME,+)* "{" member* "}"
+       | ["overlap"] "instance" NAME ":" REL "(" type,+ ")" ["where" term] "{" member* "}"
+       | ["rec"] "def" NAME "(" params ")" ":" type "=" term   # `fn` with a mandatory body
+member ::= "fn" NAME "(" params ")" ":" type ["=" term]       # signature / default / definition
+         | instance                                           # nested
+path   ::= NAME ("." NAME)*
+```
+
+- `theorem` needs a name (it is how later theorems and importers refer to it).
+- A nested `instance` is lexically scoped and hierarchically named by the path of
+  its written **leaf names** (`Outer.Inner`); it shares the outer's type
+  parameters. Its relation need NOT be declared inside the outer's relation.
+- `import` takes an alias *or* a selective list, not both. It resolves by
+  lockfile digest, never by the spelled path alone (§7).
+- **Elaboration refuses all four** with `Unsupported("… not yet elaborated")`:
+  skipping a `theorem` or a relation's laws would be unsound by omission.
+  Elaboration is the S3–S7 slices of the lu-kb design.
+- Not decided yet: qualified references at *use* sites (`P.f(x)`). The token `.`
+  also ends a quantifier binder list (`forall x: Int. P`), so a qualified name
+  needs a lexical rule (tight adjacency) that must be checked against the corpus.
+
+Also fixed here (pre-existing): the printer wrote `(a = b) = c` as `a = b = c`
+(read back as the conjunction `a = b and b = c`) and `(a ==> b) ==> c` as
+`a ==> b ==> c` (read back right-nested). Both now get parentheses; the corpus
+print/parse round trip, which failed for 209 of 217 files, now holds for all.

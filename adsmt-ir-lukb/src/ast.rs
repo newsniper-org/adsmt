@@ -49,6 +49,80 @@ pub enum Item {
     /// `goal [name]: φ` — the obligation. The body may be a sequent
     /// `H1, …, Hk |- G`, desugared at parse time to `(H1 ∧ … ∧ Hk) ==> G`.
     Goal(Option<String>, Term),
+    /// `theorem NAME: φ` — a statement that must be DISCHARGED (never assumed);
+    /// once discharged it is admitted as a proved fact. The name is required: it
+    /// is how a later theorem or an importing module refers to it.
+    Theorem(String, Term),
+    /// `import a.b.c [as x]` / `import a.b.c { n1, n2 }` — bring a theorem
+    /// package's contents into scope. Resolution is by lockfile digest, never by
+    /// the spelled path alone (see `docs/design/LUKB_SUCCESSOR_SURFACE.md` §7).
+    Import(Import),
+    /// `relation R(A, B) [| A -> B]… { members }` — a type relation (type class).
+    Relation(RelationDecl),
+    /// `[overlap] instance Leaf: R(T, …) [where φ] { members }` — an instance of
+    /// a relation. Instances may nest: an instance inside an instance's body is
+    /// active only where its enclosing instance is, and is named by the path of
+    /// leaf names (`Outer.Inner`). The inner instance's relation need NOT be
+    /// declared inside the outer instance's relation.
+    Instance(InstanceDecl),
+}
+
+/// An `import` item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Import {
+    /// The package path as written: `a.b.c` is `["a","b","c"]`.
+    pub path: Vec<String>,
+    /// `as x` — a local alias for the package.
+    pub alias: Option<String>,
+    /// `{ n1, n2 }` — a SELECTIVE import: only these names.
+    pub only: Option<Vec<String>>,
+}
+
+/// A functional dependency `from -> to` between relation parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fundep {
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+}
+
+/// A `relation` declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelationDecl {
+    pub name: String,
+    pub params: Vec<String>,
+    pub fundeps: Vec<Fundep>,
+    /// Method signatures (a `= body` is a default implementation) and
+    /// instances declared inside the relation.
+    pub members: Vec<Member>,
+}
+
+/// An `instance` declaration (also the nested form, inside another instance).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstanceDecl {
+    pub overlap: bool,
+    /// The user-written leaf name.
+    pub name: String,
+    pub relation: String,
+    pub type_args: Vec<Type>,
+    pub where_clause: Option<Term>,
+    pub members: Vec<Member>,
+}
+
+/// A method definition `fn m(params): Ret [= body]` inside a relation or an
+/// instance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MethodDecl {
+    pub name: String,
+    pub params: Vec<(Vec<String>, Type)>,
+    pub ret: Type,
+    pub body: Option<Term>,
+}
+
+/// A member of a `relation` or `instance` body.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Member {
+    Fn(MethodDecl),
+    Instance(Box<InstanceDecl>),
 }
 
 /// One datatype constructor: its name + field list (each field = an optional

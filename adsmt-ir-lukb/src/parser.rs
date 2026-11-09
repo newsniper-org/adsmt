@@ -1,11 +1,19 @@
-//! The lu-kb-successor parser — a hand-written **precedence-climbing** parser
-//! over the flat token stream (the existing lu-kb parser is a flat
-//! single-binop fold; this is the replacement the design review called for).
+//! The lu-kb-successor parser — a **PEG** (the `peg` crate) over the flat token
+//! stream the hand-written lexer produces.
 //!
 //! Precedence, loosest → tightest: `forall`/`exists`/`let` (body extends as far
 //! right as possible) > `<==>` > `==>` (right-assoc) > `or` > `and` >
-//! comparison (`= != < <= > >=`, single) > `+ -` > `* /` > unary (`not`, `-`) >
-//! application/atom.
+//! comparison (`= != < <= > >=`, chains allowed) > `+ -` > `* /` > unary
+//! (`not`, `-`) > application/atom.
+//!
+//! Items are delimited by their leading keyword, never by layout. Ordered choice
+//! replaces the old parser's hand-written two-token lookaheads; the three places
+//! that still need an explicit predicate are marked `!`/`&` below.
+//!
+//! The previous hand-written recursive-descent parser is kept, compiled only for
+//! tests, as `parser_rd` — the oracle the differential test in this file checks
+//! this grammar against (same AST on every accepted input of the shared
+//! grammar, and both reject the same inputs).
 
 use crate::ast::*;
 use crate::error::{FaceError, parse_err};
@@ -14,832 +22,53 @@ use crate::lexer::{Tok, lex};
 /// Parse a complete module from source.
 pub fn parse(src: &str) -> Result<Module, FaceError> {
     let toks = lex(src)?;
-    let mut p = Parser { toks: &toks, pos: 0, end: src.len() };
-    let mut items = Vec::new();
-    while p.peek().is_some() {
-        items.push(p.item()?);
-    }
-    Ok(Module { items })
+    lukb::module(&Toks(&toks)).map_err(|e| {
+        let at = toks.get(e.location).map(|(_, o)| *o).unwrap_or(src.len());
+        let found = match toks.get(e.location) {
+            Some((t, _)) => format!("`{t:?}`"),
+            None => "end of input".to_string(),
+        };
+        let mut want: Vec<&str> = e.expected.tokens().collect();
+        want.sort_unstable();
+        want.dedup();
+        parse_err(at, format!("expected {}, found {found}", want.join(" or ")))
+    })
 }
 
-struct Parser<'a> {
-    toks: &'a [(Tok, usize)],
-    pos: usize,
-    end: usize,
-}
+/// The token stream as a `peg` input. `peg` only reads a plain slice when its
+/// elements are `Copy`; a `Tok` owns its text, so the input yields `&(Tok, usize)`
+/// (a `Copy` reference) instead.
+pub struct Toks<'a>(pub &'a [(Tok, usize)]);
 
-impl<'a> Parser<'a> {
-    fn peek(&self) -> Option<&Tok> {
-        self.toks.get(self.pos).map(|(t, _)| t)
+impl peg::Parse for Toks<'_> {
+    type PositionRepr = usize;
+    fn start(&self) -> usize {
+        0
     }
-    fn at(&self) -> usize {
-        self.toks.get(self.pos).map(|(_, o)| *o).unwrap_or(self.end)
+    fn is_eof(&self, pos: usize) -> bool {
+        pos >= self.0.len()
     }
-    fn advance(&mut self) -> Option<&'a Tok> {
-        let t = self.toks.get(self.pos).map(|(t, _)| t);
-        if t.is_some() {
-            self.pos += 1;
-        }
-        t
-    }
-    fn eat(&mut self, t: &Tok) -> bool {
-        if self.peek() == Some(t) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-    fn expect(&mut self, t: &Tok) -> Result<(), FaceError> {
-        if self.eat(t) {
-            Ok(())
-        } else {
-            Err(parse_err(self.at(), format!("expected `{t:?}`, found `{:?}`", self.peek())))
-        }
-    }
-    fn ident(&mut self) -> Result<String, FaceError> {
-        match self.advance() {
-            Some(Tok::Ident(s)) => Ok(s.clone()),
-            other => Err(parse_err(self.at(), format!("expected an identifier, found `{other:?}`"))),
-        }
-    }
-
-    // ── items ────────────────────────────────────────────────────────────
-    fn item(&mut self) -> Result<Item, FaceError> {
-        match self.peek() {
-            Some(Tok::Sort) => {
-                self.advance();
-                Ok(Item::Sort(self.ident()?))
-            }
-            Some(Tok::Const) => {
-                self.advance();
-                let name = self.ident()?;
-                self.expect(&Tok::Colon)?;
-                Ok(Item::Const(name, self.type_()?))
-            }
-            Some(Tok::Fn) | Some(Tok::Rec) => {
-                // `rec` is a PREFIX on `fn`, not an item of its own.
-                let rec = self.eat(&Tok::Rec);
-                if rec && !matches!(self.peek(), Some(Tok::Fn)) {
-                    return Err(parse_err(
-                        self.at(),
-                        format!("`rec` modifies `fn`, found `{:?}`", self.peek()),
-                    ));
-                }
-                self.advance();
-                let name = self.ident()?;
-                self.expect(&Tok::LParen)?;
-                let mut params = Vec::new();
-                if !matches!(self.peek(), Some(Tok::RParen)) {
-                    params.push(self.param_group()?);
-                    while self.eat(&Tok::Comma) {
-                        params.push(self.param_group()?);
-                    }
-                }
-                self.expect(&Tok::RParen)?;
-                self.expect(&Tok::Colon)?;
-                let ret = self.type_()?;
-                let decreases = if self.eat(&Tok::Decreases) {
-                    self.expect(&Tok::LBracket)?;
-                    let dec = self.term()?;
-                    self.expect(&Tok::RBracket)?;
-                    Some(dec)
-                } else {
-                    None
-                };
-                // an optional `= body` makes it a (non-recursive) definition.
-                let body = if self.eat(&Tok::Eq) { Some(self.term()?) } else { None };
-                let mut mutual = Vec::new();
-                while self.eat(&Tok::And) {
-                    // `and fn g(…)`, with the keyword REQUIRED. It used to be
-                    // optional, which cost more than it bought: a bodied group
-                    // written `… = body and g(…)` could not parse anyway (the
-                    // conjunction reads `g(` as an application and dies inside
-                    // the argument list), so the only shape the optional form
-                    // accepted was a bodyless declaration group — zero of which
-                    // exist in the corpus, the tests, or the printer, which has
-                    // always emitted `and fn`. Requiring it is what lets the
-                    // expression parser drop its guess entirely (see `fn and`).
-                    // `rec` marks the GROUP, on its first member — mutual
-                    // recursion is a property of the group, not of one member
-                    // (and the admitter guards all the bodies together). Say
-                    // that, rather than reporting a bare "expected `fn`".
-                    if matches!(self.peek(), Some(Tok::Rec)) {
-                        return Err(parse_err(
-                            self.at(),
-                            "`rec` belongs on the FIRST member of a mutual group and \
-                             covers all of them — write `rec fn f(…) … and fn g(…) …`"
-                                .to_string(),
-                        ));
-                    }
-                    self.expect(&Tok::Fn)?;
-                    let mname = self.ident()?;
-                    self.expect(&Tok::LParen)?;
-                    let mut mparams = Vec::new();
-                    if !matches!(self.peek(), Some(Tok::RParen)) {
-                        mparams.push(self.param_group()?);
-                        while self.eat(&Tok::Comma) {
-                            mparams.push(self.param_group()?);
-                        }
-                    }
-                    self.expect(&Tok::RParen)?;
-                    self.expect(&Tok::Colon)?;
-                    let mret = self.type_()?;
-                    let mdecreases = if self.eat(&Tok::Decreases) {
-                        self.expect(&Tok::LBracket)?;
-                        let dec = self.term()?;
-                        self.expect(&Tok::RBracket)?;
-                        Some(dec)
-                    } else {
-                        None
-                    };
-                    let mbody = if self.eat(&Tok::Eq) { Some(self.term()?) } else { None };
-                    mutual.push((mname, mparams, mret, mdecreases, mbody));
-                }
-                Ok(Item::Fn { name, params, ret, body, rec, decreases, mutual })
-            }
-            Some(Tok::Data) => {
-                self.advance();
-                let name = self.ident()?;
-                let mut ctors = Vec::new();
-                if self.eat(&Tok::Eq) {
-                    if matches!(self.peek(), Some(Tok::Ident(_))) {
-                        ctors.push(self.ctor()?);
-                        while self.eat(&Tok::Pipe) {
-                            ctors.push(self.ctor()?);
-                        }
-                    }
-                }
-                let mut mutual = Vec::new();
-                while self.eat(&Tok::And) {
-                    let mname = self.ident()?;
-                    self.expect(&Tok::Eq)?;
-                    let mut mctors = Vec::new();
-                    if matches!(self.peek(), Some(Tok::Ident(_))) {
-                        mctors.push(self.ctor()?);
-                        while self.eat(&Tok::Pipe) {
-                            mctors.push(self.ctor()?);
-                        }
-                    }
-                    mutual.push((mname, mctors));
-                }
-                Ok(Item::Data { name, ctors, mutual })
-            }
-            Some(Tok::Axiom) => {
-                self.advance();
-                let name = self.opt_name()?;
-                self.expect(&Tok::Colon)?;
-                Ok(Item::Axiom(name, self.block_body()?))
-            }
-            Some(Tok::Assume) => {
-                self.advance();
-                let name = self.opt_name()?;
-                self.expect(&Tok::Colon)?;
-                Ok(Item::Assume(name, self.block_body()?))
-            }
-            Some(Tok::Goal) => {
-                self.advance();
-                let name = self.opt_name()?;
-                self.expect(&Tok::Colon)?;
-                Ok(Item::Goal(name, self.goal_body()?))
-            }
-            other => Err(parse_err(
-                self.at(),
-                format!(
-                    "expected an item (sort/const/fn/data/axiom/assume/goal), found `{other:?}`"
-                ),
-            )),
-        }
-    }
-
-    /// One match arm: `pattern (if guard)? => body`. The guard reuses the `if`
-    /// keyword (Rust's `pat if g => body`); the clause arrow is `=>`
-    /// (`Tok::FatArrow`), lexically distinct from the function-type `->`.
-    fn arm(&mut self) -> Result<Arm, FaceError> {
-        let pattern = self.pattern()?;
-        let guard =
-            if self.eat(&Tok::If) { Some(self.term()?) } else { None };
-        self.expect(&Tok::FatArrow)?;
-        Ok(Arm { pattern, guard, body: self.term()? })
-    }
-
-    /// A v1 (flat) pattern: `_`, a bare name (binder or nullary ctor — resolved
-    /// in elab), `C(x, _, …)`, or a `true`/`false` Prop-literal. Reuses the
-    /// ident-then-`(`? two-token lookahead the `ctor()` parser uses.
-    fn pattern(&mut self) -> Result<Pattern, FaceError> {
-        match self.peek() {
-            Some(Tok::True) => {
-                self.advance();
-                Ok(Pattern::Bool(true))
-            }
-            Some(Tok::False) => {
-                self.advance();
-                Ok(Pattern::Bool(false))
-            }
-            Some(Tok::Int(s)) => {
-                let s = s.clone();
-                self.advance();
-                Ok(Pattern::IntLit(s))
-            }
-            Some(Tok::Real(s)) => {
-                let s = s.clone();
-                self.advance();
-                Ok(Pattern::RealLit(s))
-            }
-            Some(Tok::Ident(_)) => {
-                let name = self.ident()?;
-                if self.eat(&Tok::LParen) {
-                    let mut args = vec![self.pat_arg()?];
-                    while self.eat(&Tok::Comma) {
-                        args.push(self.pat_arg()?);
-                    }
-                    self.expect(&Tok::RParen)?;
-                    Ok(Pattern::Ctor(name, args))
-                } else if name == "_" {
-                    Ok(Pattern::Wild)
-                } else {
-                    Ok(Pattern::Bind(name))
-                }
-            }
-            other => Err(parse_err(
-                self.at(),
-                format!("expected a match pattern (`_`, a name, `C(…)`, or true/false), found `{other:?}`"),
-            )),
-        }
-    }
-
-    /// A flat constructor-pattern argument: `_` or a fresh binder name.
-    fn pat_arg(&mut self) -> Result<PatArg, FaceError> {
-        let name = self.ident()?;
-        Ok(if name == "_" { PatArg::Wild } else { PatArg::Bind(name) })
-    }
-
-    /// A datatype constructor `name` or `name(field, …)`.
-    fn ctor(&mut self) -> Result<Ctor, FaceError> {
-        let name = self.ident()?;
-        let mut fields = Vec::new();
-        if self.eat(&Tok::LParen) {
-            if !matches!(self.peek(), Some(Tok::RParen)) {
-                fields.push(self.ctor_field()?);
-                while self.eat(&Tok::Comma) {
-                    fields.push(self.ctor_field()?);
-                }
-            }
-            self.expect(&Tok::RParen)?;
-        }
-        Ok((name, fields))
-    }
-
-    /// A constructor field: `selname: Type` (a named selector) or a positional
-    /// `Type`. The selector name is surface sugar — it round-trips but the
-    /// kernel/solver synthesize positional selectors.
-    fn ctor_field(&mut self) -> Result<(Option<String>, Type), FaceError> {
-        // a leading `ident :` is a selector name; otherwise the field is a bare type.
-        if matches!(self.peek(), Some(Tok::Ident(_)))
-            && matches!(self.toks.get(self.pos + 1), Some((Tok::Colon, _)))
-        {
-            let name = self.ident()?;
-            self.expect(&Tok::Colon)?;
-            Ok((Some(name), self.type_()?))
-        } else {
-            Ok((None, self.type_()?))
-        }
-    }
-
-    /// An optional item name (present when the next token before `:` is an ident).
-    fn opt_name(&mut self) -> Result<Option<String>, FaceError> {
-        if matches!(self.peek(), Some(Tok::Ident(_))) {
-            Ok(Some(self.ident()?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// A goal body: either a sequent `H1, …, Hk |- G` (→ `(∧ H) ==> G`) or a
-    /// **block** of conjoined terms (the indentation-block form, terminated by
-    /// the next item keyword / EOF — the layout is purely visual since item
-    /// keywords delimit items and application is parenthesised).
-    fn goal_body(&mut self) -> Result<Term, FaceError> {
-        let first = self.term()?;
-        if matches!(self.peek(), Some(Tok::Comma | Tok::Turnstile)) {
-            let mut hyps = vec![first];
-            while self.eat(&Tok::Comma) {
-                hyps.push(self.term()?);
-            }
-            self.expect(&Tok::Turnstile)?;
-            // the conclusion may itself be a block of conjoined terms.
-            let g = self.term()?;
-            let concl = self.block_rest(g)?;
-            let h = and_chain(hyps);
-            Ok(Term::Bin(BinOp::Implies, Box::new(h), Box::new(concl)))
-        } else {
-            self.block_rest(first)
-        }
-    }
-
-    /// An `axiom`/`assume` body: a block of 1+ conjoined terms.
-    fn block_body(&mut self) -> Result<Term, FaceError> {
-        let first = self.term()?;
-        self.block_rest(first)
-    }
-
-    /// Given an already-parsed first term, conjoin any further terms of the
-    /// block (continuing while the next token can begin a term).
-    fn block_rest(&mut self, first: Term) -> Result<Term, FaceError> {
-        let mut ts = vec![first];
-        while self.starts_term() {
-            ts.push(self.term()?);
-        }
-        Ok(and_chain(ts))
-    }
-
-    /// Whether the cursor is at a token that can begin a term (so a block body
-    /// continues). Item keywords, `,`, `|-`, `)`, `}`, and EOF stop it.
-    fn starts_term(&self) -> bool {
-        matches!(
-            self.peek(),
-            Some(
-                Tok::Ident(_)
-                    | Tok::Int(_)
-                    | Tok::Real(_)
-                    | Tok::True
-                    | Tok::False
-                    | Tok::LParen
-                    | Tok::Not
-                    | Tok::Minus
-                    | Tok::Forall
-                    | Tok::Exists
-                    | Tok::Let
-                    | Tok::If
-                    | Tok::Match
-            )
-        )
-    }
-
-    // ── types ────────────────────────────────────────────────────────────
-    /// A type: a type atom optionally followed by `-> U` (a **function type**,
-    /// right-associative, so `A -> B -> C` = `A -> (B -> C)`).
-    fn type_(&mut self) -> Result<Type, FaceError> {
-        let atom = self.type_atom()?;
-        if self.eat(&Tok::Arrow) {
-            let cod = self.type_()?; // right-associative
-            Ok(Type::Arrow(Box::new(atom), Box::new(cod)))
-        } else {
-            Ok(atom)
-        }
-    }
-
-    /// A type atom: a refinement type `{v:T|φ}`, a parametric `F(T, …)`, or a
-    /// named sort `S`.
-    fn type_atom(&mut self) -> Result<Type, FaceError> {
-        // a **refinement type** `{ v : T | φ }` — a base sort carved by a
-        // predicate over the single bound value `v`. Usable wherever a type is
-        // (const / fn param / fn return). The predicate may mention generic
-        // predicate parameters `'p` (predicate-polymorphic; bound at the `fn`).
-        if self.eat(&Tok::LBrace) {
-            let var = self.ident()?;
-            self.expect(&Tok::Colon)?;
-            let base = self.type_()?;
-            self.expect(&Tok::Pipe)?;
-            let pred = self.term()?;
-            self.expect(&Tok::RBrace)?;
-            return Ok(Type::Refine { var, base: Box::new(base), pred: Box::new(pred) });
-        }
-        // a parenthesised type `( T )` — needed to write an arrow DOMAIN, e.g.
-        // `(A -> B) -> C` (without the parens, `->` is right-associative).
-        if self.eat(&Tok::LParen) {
-            let t = self.type_()?;
-            self.expect(&Tok::RParen)?;
-            return Ok(t);
-        }
-        let name = self.ident()?;
-        if self.eat(&Tok::LParen) {
-            let mut args = vec![self.type_arg()?];
-            while self.eat(&Tok::Comma) {
-                args.push(self.type_arg()?);
-            }
-            self.expect(&Tok::RParen)?;
-            Ok(Type::App(name, args))
-        } else {
-            Ok(Type::Name(name))
-        }
-    }
-
-    /// A parametric-sort ARGUMENT — a NUMERAL (a value parameter of a dependent
-    /// ring sort, e.g. the `7` in `GF(7)`), carried as `Type::Name("7")` for the
-    /// elaborator to parse + validate, or else a nested type.
-    fn type_arg(&mut self) -> Result<Type, FaceError> {
-        if let Some(Tok::Int(s)) = self.peek() {
-            let s = s.clone();
-            self.advance();
-            return Ok(Type::Name(s));
-        }
-        self.type_()
-    }
-
-    // ── terms (precedence climbing) ───────────────────────────────────────
-    fn term(&mut self) -> Result<Term, FaceError> {
-        self.iff()
-    }
-
-    fn binders(&mut self) -> Result<Vec<Binder>, FaceError> {
-        let mut out = vec![self.binder()?];
-        while self.eat(&Tok::Comma) {
-            out.push(self.binder()?);
-        }
-        Ok(out)
-    }
-    fn binder(&mut self) -> Result<Binder, FaceError> {
-        // a **refinement-type** group `{names : T | φ}` — a general domain
-        // restriction by an arbitrary predicate `φ` (the generalisation of the
-        // `(n:T) op rhs` comparison constraint below).
-        if self.eat(&Tok::LBrace) {
-            let first = self.ident()?;
-            // an **image binder** `{ y = e | c }` — the `=` distinguishes it from
-            // the refinement binder `{ names : T | φ }` (which uses `:`). `y` is
-            // the image var, `e` (= `f(x)`) the image, `c` the preimage's
-            // constraint; the type is inferred from `f`'s domain at elaboration.
-            if self.eat(&Tok::Eq) {
-                let e = self.term()?;
-                self.expect(&Tok::Pipe)?;
-                let c = self.term()?;
-                self.expect(&Tok::RBrace)?;
-                return Ok(Binder {
-                    names: vec![first],
-                    ty: Type::Name("_".to_string()),
-                    constraint: None,
-                    range: None,
-                    refinement: None,
-                    image: Some((Box::new(e), Box::new(c))),
-                });
-            }
-            let mut names = vec![first];
-            while matches!(self.peek(), Some(Tok::Ident(_))) {
-                names.push(self.ident()?);
-            }
-            self.expect(&Tok::Colon)?;
-            let ty = self.type_()?;
-            self.expect(&Tok::Pipe)?;
-            let pred = self.term()?; // an arbitrary Bool predicate over the names
-            self.expect(&Tok::RBrace)?;
-            return Ok(Binder {
-                names,
-                ty,
-                constraint: None,
-                range: None,
-                refinement: Some(Box::new(pred)),
-                image: None,
-            });
-        }
-        // a parenthesised group `(names: T)` may carry an inline refinement
-        // constraint `op rhs`.
-        if self.eat(&Tok::LParen) {
-            let mut names = vec![self.ident()?];
-            while matches!(self.peek(), Some(Tok::Ident(_))) {
-                names.push(self.ident()?);
-            }
-            self.expect(&Tok::Colon)?;
-            let ty = self.type_()?;
-            self.expect(&Tok::RParen)?;
-            let constraint = if let Some(op) = self.cmp_op() {
-                self.advance();
-                Some((op, Box::new(self.add()?)))
-            } else {
-                None
-            };
-            return Ok(Binder { names, ty, constraint, range: None, refinement: None, image: None });
-        }
-        // bare form: either a bounded range `x in lo..hi` (single name) or a
-        // plain `names: T`.
-        let first = self.ident()?;
-        if self.eat(&Tok::In) {
-            let lo = self.add()?;
-            self.expect(&Tok::DotDot)?;
-            let hi = self.add()?;
-            return Ok(Binder {
-                names: vec![first],
-                ty: Type::Name("Int".to_string()),
-                constraint: None,
-                range: Some((Box::new(lo), Box::new(hi))),
-                refinement: None,
-                image: None,
-            });
-        }
-        let mut names = vec![first];
-        while matches!(self.peek(), Some(Tok::Ident(_))) {
-            names.push(self.ident()?);
-        }
-        self.expect(&Tok::Colon)?;
-        let ty = self.type_()?;
-        Ok(Binder { names, ty, constraint: None, range: None, refinement: None, image: None })
-    }
-
-    /// Zero or more trigger clauses following a quantifier body: `trigger pat`
-    /// (single pattern) or `trigger { p1, p2 }` (multi-pattern). Patterns parse
-    /// at the application level so a following operator (`… trigger f(x) and q`)
-    /// is left to the enclosing context rather than swallowed.
-    fn triggers(&mut self) -> Result<Vec<Vec<Term>>, FaceError> {
-        let mut out = Vec::new();
-        while self.eat(&Tok::Trigger) {
-            if self.eat(&Tok::LBrace) {
-                let mut pats = vec![self.app()?];
-                while self.eat(&Tok::Comma) {
-                    pats.push(self.app()?);
-                }
-                self.expect(&Tok::RBrace)?;
-                out.push(pats);
-            } else {
-                out.push(vec![self.app()?]);
-            }
-        }
-        Ok(out)
-    }
-
-    /// A function parameter group `names+ : type`.
-    fn param_group(&mut self) -> Result<(Vec<String>, Type), FaceError> {
-        let mut names = vec![self.ident()?];
-        while matches!(self.peek(), Some(Tok::Ident(_))) {
-            names.push(self.ident()?);
-        }
-        self.expect(&Tok::Colon)?;
-        Ok((names, self.type_()?))
-    }
-
-    /// The comparison operator at the cursor (without consuming it).
-    fn cmp_op(&self) -> Option<BinOp> {
-        Some(match self.peek()? {
-            Tok::Eq => BinOp::Eq,
-            Tok::Ne => BinOp::Ne,
-            Tok::Lt => BinOp::Lt,
-            Tok::Le => BinOp::Le,
-            Tok::Gt => BinOp::Gt,
-            Tok::Ge => BinOp::Ge,
-            _ => return None,
-        })
-    }
-
-    fn iff(&mut self) -> Result<Term, FaceError> {
-        let mut lhs = self.implies()?;
-        while self.eat(&Tok::Iff) {
-            let rhs = self.implies()?;
-            lhs = Term::Bin(BinOp::Iff, Box::new(lhs), Box::new(rhs));
-        }
-        Ok(lhs)
-    }
-    fn implies(&mut self) -> Result<Term, FaceError> {
-        let lhs = self.or()?;
-        if self.eat(&Tok::Implies) {
-            // right-associative
-            let rhs = self.implies()?;
-            Ok(Term::Bin(BinOp::Implies, Box::new(lhs), Box::new(rhs)))
-        } else {
-            Ok(lhs)
-        }
-    }
-    fn or(&mut self) -> Result<Term, FaceError> {
-        let mut lhs = self.and()?;
-        while self.eat(&Tok::Or) {
-            lhs = Term::Bin(BinOp::Or, Box::new(lhs), Box::new(self.and()?));
-        }
-        Ok(lhs)
-    }
-    /// Boolean conjunction.
-    ///
-    /// One lookahead, and only one: a mutual `fn` continuation (`… and fn g(…)`)
-    /// is written where a term parse is still in flight, so `and` followed by
-    /// `fn`/`rec` ends the conjunction.
-    ///
-    /// There is deliberately NO lookahead for a mutual `data` continuation. The
-    /// `and` of `data X = … and Y = …` is consumed at ITEM level, and a `data`
-    /// item never has a term parse in flight when it reaches one — constructor
-    /// lists are read by `ctor()`, and the only terms inside are refinement
-    /// predicates, which are closed by `}`. So the expression parser is never
-    /// positioned at a mutual-`data` `and` and has nothing to guess.
-    ///
-    /// Guessing anyway is what broke it: a rule that also stopped at
-    /// `and <ident> =` swallowed ordinary conjunctions. `p and q = r` parsed as
-    /// `p` and the rest was handed back to the item parser, which reported
-    /// "expected an item … found `And`" from a position nowhere near the cause.
-    /// `a = b and c = d` silently kept only its first conjunct. Measured, 56
-    /// corpus files stopped parsing — the dominant Verus shape is
-    /// `(uInv(64, `r!`) and `r!` = EucMod(…))`. `or`, `==>` and `<==>` never
-    /// grew the rule, so only `and` regressed, which made it look like a typo
-    /// rather than a grammar bug.
-    fn and(&mut self) -> Result<Term, FaceError> {
-        let mut lhs = self.cmp()?;
-        while matches!(self.peek(), Some(Tok::And)) {
-            if matches!(self.toks.get(self.pos + 1), Some((Tok::Fn | Tok::Rec, _))) {
-                break;
-            }
-            self.advance();
-            lhs = Term::Bin(BinOp::And, Box::new(lhs), Box::new(self.cmp()?));
-        }
-        Ok(lhs)
-    }
-    fn cmp(&mut self) -> Result<Term, FaceError> {
-        // a chain `a < b < c …` desugars to `(a<b) and (b<c) and …`.
-        let mut operands = vec![self.add()?];
-        let mut ops = Vec::new();
-        while let Some(op) = self.cmp_op() {
-            self.advance();
-            ops.push(op);
-            operands.push(self.add()?);
-        }
-        if ops.is_empty() {
-            return Ok(operands.pop().expect("one operand"));
-        }
-        let mut conj: Option<Term> = None;
-        for (i, op) in ops.into_iter().enumerate() {
-            let c = Term::Bin(op, Box::new(operands[i].clone()), Box::new(operands[i + 1].clone()));
-            conj = Some(match conj {
-                None => c,
-                Some(prev) => Term::Bin(BinOp::And, Box::new(prev), Box::new(c)),
-            });
-        }
-        Ok(conj.expect("≥1 comparison"))
-    }
-    fn add(&mut self) -> Result<Term, FaceError> {
-        let mut lhs = self.mul()?;
-        loop {
-            let op = match self.peek() {
-                Some(Tok::Plus) => BinOp::Add,
-                Some(Tok::Minus) => BinOp::Sub,
-                _ => break,
-            };
-            self.advance();
-            lhs = Term::Bin(op, Box::new(lhs), Box::new(self.mul()?));
-        }
-        Ok(lhs)
-    }
-    fn mul(&mut self) -> Result<Term, FaceError> {
-        let mut lhs = self.unary()?;
-        loop {
-            let op = match self.peek() {
-                Some(Tok::Star) => BinOp::Mul,
-                Some(Tok::Slash) => BinOp::Div,
-                _ => break,
-            };
-            self.advance();
-            lhs = Term::Bin(op, Box::new(lhs), Box::new(self.unary()?));
-        }
-        Ok(lhs)
-    }
-    fn unary(&mut self) -> Result<Term, FaceError> {
-        match self.peek() {
-            Some(Tok::Not) => {
-                self.advance();
-                Ok(Term::Not(Box::new(self.unary()?)))
-            }
-            Some(Tok::Minus) => {
-                self.advance();
-                Ok(Term::Neg(Box::new(self.unary()?)))
-            }
-            // quantifiers / let bind loosest but may appear in operand position
-            // (`not exists x. P`, `a and forall y. Q`); the body extends as far
-            // right as possible because it parses a full `term`.
-            Some(Tok::Forall) => {
-                self.advance();
-                let bs = self.binders()?;
-                self.expect(&Tok::Dot)?;
-                let body = self.term()?;
-                let trigs = self.triggers()?;
-                Ok(Term::Forall(bs, Box::new(body), trigs))
-            }
-            Some(Tok::Exists) => {
-                self.advance();
-                let bs = self.binders()?;
-                self.expect(&Tok::Dot)?;
-                let body = self.term()?;
-                let trigs = self.triggers()?;
-                Ok(Term::Exists(bs, Box::new(body), trigs))
-            }
-            Some(Tok::Let) => {
-                self.advance();
-                let x = self.ident()?;
-                self.expect(&Tok::Eq)?;
-                let e = self.term()?;
-                self.expect(&Tok::In)?;
-                Ok(Term::Let(x, Box::new(e), Box::new(self.term()?)))
-            }
-            // `if c then a else b` — `else` is mandatory (an `if` is an
-            // expression and must denote a value); each part is a full `term()`
-            // (the `then`/`else` keywords bound the condition/then-branch, and
-            // the else-branch extends maximally right, like `let … in`).
-            Some(Tok::If) => {
-                self.advance();
-                let c = self.term()?;
-                self.expect(&Tok::Then)?;
-                let a = self.term()?;
-                self.expect(&Tok::Else)?;
-                Ok(Term::If(Box::new(c), Box::new(a), Box::new(self.term()?)))
-            }
-            // `match e { pat (if g)? => body, … }` — `,`-separated arms with an
-            // optional trailing comma (the `data` ctor-loop analogue). The
-            // scrutinee is a full `term()` (it stops at `{`, which no term
-            // consumes); each body extends until `,` / `}`.
-            Some(Tok::Match) => {
-                self.advance();
-                let scrut = self.term()?;
-                self.expect(&Tok::LBrace)?;
-                let mut arms = vec![self.arm()?];
-                while self.eat(&Tok::Comma) {
-                    if matches!(self.peek(), Some(Tok::RBrace)) {
-                        break; // trailing comma
-                    }
-                    arms.push(self.arm()?);
-                }
-                self.expect(&Tok::RBrace)?;
-                Ok(Term::Match(Box::new(scrut), arms))
-            }
-            // `solve <G-block> by [:] <L-block>` — each block is a full term (a
-            // `let`-chain ends in its denoted proposition). `by` is a keyword, so
-            // the `G` term parser stops at it; an optional `:` matches the `by:`
-            // surface style.
-            Some(Tok::Solve) => {
-                self.advance();
-                let g = self.term()?;
-                self.expect(&Tok::By)?;
-                self.eat(&Tok::Colon);
-                let l = self.term()?;
-                Ok(Term::SolveBy(Box::new(g), Box::new(l)))
-            }
-            Some(Tok::Fn) => {
-                self.advance();
-                self.lambda_expr(false)
-            }
-            Some(Tok::Rec) => {
-                if matches!(self.toks.get(self.pos + 1), Some((Tok::Fn, _))) {
-                    self.advance();
-                    self.advance();
-                    self.lambda_expr(true)
-                } else {
-                    self.app()
-                }
-            }
-            _ => self.app(),
-        }
-    }
-    fn app(&mut self) -> Result<Term, FaceError> {
-        // atom, optionally a call `f(args)`.
-        match self.advance().cloned() {
-            Some(Tok::Ident(name)) => {
-                if self.eat(&Tok::LParen) {
-                    let mut args = Vec::new();
-                    if !matches!(self.peek(), Some(Tok::RParen)) {
-                        args.push(self.term()?);
-                        while self.eat(&Tok::Comma) {
-                            args.push(self.term()?);
-                        }
-                    }
-                    self.expect(&Tok::RParen)?;
-                    Ok(Term::Call(name, args))
-                } else {
-                    Ok(Term::Var(name))
-                }
-            }
-            Some(Tok::Int(s)) => Ok(Term::IntLit(s)),
-            Some(Tok::Real(s)) => Ok(Term::RealLit(s)),
-            Some(Tok::True) => Ok(Term::Bool(true)),
-            Some(Tok::False) => Ok(Term::Bool(false)),
-            Some(Tok::LParen) => {
-                let mut t = self.term()?;
-                self.expect(&Tok::RParen)?;
-                while self.eat(&Tok::LParen) {
-                    let mut args = Vec::new();
-                    if !matches!(self.peek(), Some(Tok::RParen)) {
-                        args.push(self.term()?);
-                        while self.eat(&Tok::Comma) {
-                            args.push(self.term()?);
-                        }
-                    }
-                    self.expect(&Tok::RParen)?;
-                    t = Term::App(Box::new(t), args);
-                }
-                Ok(t)
-            }
-            other => Err(parse_err(self.at(), format!("expected an atom, found `{other:?}`"))),
-        }
-    }
-
-    fn lambda_expr(&mut self, rec: bool) -> Result<Term, FaceError> {
-        let name = self.opt_name()?;
-        self.expect(&Tok::LParen)?;
-        let mut params = Vec::new();
-        if !matches!(self.peek(), Some(Tok::RParen)) {
-            params.push(self.param_group()?);
-            while self.eat(&Tok::Comma) {
-                params.push(self.param_group()?);
-            }
-        }
-        self.expect(&Tok::RParen)?;
-        self.expect(&Tok::Colon)?;
-        let ret = self.type_()?;
-        self.expect(&Tok::Eq)?;
-        let body = self.term()?;
-        Ok(Term::Lam { name, params, ret, body: Box::new(body), rec })
+    fn position_repr(&self, pos: usize) -> usize {
+        pos
     }
 }
 
+impl<'a, 'input> peg::ParseElem<'input> for Toks<'a>
+where
+    'a: 'input,
+{
+    type Element = &'input (Tok, usize);
+    fn parse_elem(&'input self, pos: usize) -> peg::RuleResult<Self::Element> {
+        match self.0.get(pos) {
+            Some(t) => peg::RuleResult::Matched(pos + 1, t),
+            None => peg::RuleResult::Failed,
+        }
+    }
+}
+
+/// A function signature as the grammar reads it:
+/// `(name, params, ret, decreases, body)`.
+type FnSig = (String, Vec<(Vec<String>, Type)>, Type, Option<Term>, Option<Term>);
 
 /// Left-fold a non-empty list of terms with `and` (a single term unchanged).
 fn and_chain(mut ts: Vec<Term>) -> Term {
@@ -848,4 +77,544 @@ fn and_chain(mut ts: Vec<Term>) -> Term {
         acc = Term::Bin(BinOp::And, Box::new(acc), Box::new(t));
     }
     acc
+}
+
+/// `a < b < c` is `(a<b) and (b<c)`; a single operand is returned unchanged.
+fn cmp_chain(first: Term, rest: Vec<(BinOp, Term)>) -> Term {
+    if rest.is_empty() {
+        return first;
+    }
+    let mut operands = vec![first];
+    let mut ops = Vec::new();
+    for (op, x) in rest {
+        ops.push(op);
+        operands.push(x);
+    }
+    let mut conj: Option<Term> = None;
+    for (i, op) in ops.into_iter().enumerate() {
+        let c = Term::Bin(op, Box::new(operands[i].clone()), Box::new(operands[i + 1].clone()));
+        conj = Some(match conj {
+            None => c,
+            Some(prev) => Term::Bin(BinOp::And, Box::new(prev), Box::new(c)),
+        });
+    }
+    conj.expect("at least one comparison")
+}
+
+fn left_fold(first: Term, rest: Vec<(BinOp, Term)>) -> Term {
+    rest.into_iter().fold(first, |l, (op, r)| Term::Bin(op, Box::new(l), Box::new(r)))
+}
+
+fn fn_item(rec: bool, s: FnSig, mutual: Vec<FnSig>) -> Item {
+    let (name, params, ret, decreases, body) = s;
+    Item::Fn { name, params, ret, body, rec, decreases, mutual }
+}
+
+peg::parser! {
+    grammar lukb<'a>() for Toks<'a> {
+        // ── tokens ───────────────────────────────────────────────────────
+        // Each token is `quiet!` with a readable `expected!` name, so a parse
+        // error lists "`:`" rather than the pattern text.
+        rule ident() -> String
+            = quiet!{ [(Tok::Ident(s), _)] { s.clone() } } / expected!("an identifier")
+        rule int_lit() -> String
+            = quiet!{ [(Tok::Int(s), _)] { s.clone() } } / expected!("an integer")
+        rule real_lit() -> String
+            = quiet!{ [(Tok::Real(s), _)] { s.clone() } } / expected!("a real numeral")
+
+        rule k_sort()      = quiet!{ [(Tok::Sort, _)] }      / expected!("`sort`")
+        rule k_const()     = quiet!{ [(Tok::Const, _)] }     / expected!("`const`")
+        rule k_fn()        = quiet!{ [(Tok::Fn, _)] }        / expected!("`fn`")
+        rule k_rec()       = quiet!{ [(Tok::Rec, _)] }       / expected!("`rec`")
+        rule k_data()      = quiet!{ [(Tok::Data, _)] }      / expected!("`data`")
+        rule k_axiom()     = quiet!{ [(Tok::Axiom, _)] }     / expected!("`axiom`")
+        rule k_assume()    = quiet!{ [(Tok::Assume, _)] }    / expected!("`assume`")
+        rule k_goal()      = quiet!{ [(Tok::Goal, _)] }      / expected!("`goal`")
+        rule k_forall()    = quiet!{ [(Tok::Forall, _)] }    / expected!("`forall`")
+        rule k_exists()    = quiet!{ [(Tok::Exists, _)] }    / expected!("`exists`")
+        rule k_let()       = quiet!{ [(Tok::Let, _)] }       / expected!("`let`")
+        rule k_in()        = quiet!{ [(Tok::In, _)] }        / expected!("`in`")
+        rule k_trigger()   = quiet!{ [(Tok::Trigger, _)] }   / expected!("`trigger`")
+        rule k_solve()     = quiet!{ [(Tok::Solve, _)] }     / expected!("`solve`")
+        rule k_by()        = quiet!{ [(Tok::By, _)] }        / expected!("`by`")
+        rule k_not()       = quiet!{ [(Tok::Not, _)] }       / expected!("`not`")
+        rule k_and()       = quiet!{ [(Tok::And, _)] }       / expected!("`and`")
+        rule k_or()        = quiet!{ [(Tok::Or, _)] }        / expected!("`or`")
+        rule k_true()      = quiet!{ [(Tok::True, _)] }      / expected!("`true`")
+        rule k_false()     = quiet!{ [(Tok::False, _)] }     / expected!("`false`")
+        rule k_if()        = quiet!{ [(Tok::If, _)] }        / expected!("`if`")
+        rule k_then()      = quiet!{ [(Tok::Then, _)] }      / expected!("`then`")
+        rule k_else()      = quiet!{ [(Tok::Else, _)] }      / expected!("`else`")
+        rule k_match()     = quiet!{ [(Tok::Match, _)] }     / expected!("`match`")
+        rule k_decreases() = quiet!{ [(Tok::Decreases, _)] } / expected!("`decreases`")
+        rule k_def()       = quiet!{ [(Tok::Def, _)] }       / expected!("`def`")
+        rule k_theorem()   = quiet!{ [(Tok::Theorem, _)] }   / expected!("`theorem`")
+        rule k_import()    = quiet!{ [(Tok::Import, _)] }    / expected!("`import`")
+        rule k_as()        = quiet!{ [(Tok::As, _)] }        / expected!("`as`")
+        rule k_relation()  = quiet!{ [(Tok::Relation, _)] }  / expected!("`relation`")
+        rule k_instance()  = quiet!{ [(Tok::Instance, _)] }  / expected!("`instance`")
+        rule k_overlap()   = quiet!{ [(Tok::Overlap, _)] }   / expected!("`overlap`")
+        rule k_where()     = quiet!{ [(Tok::Where, _)] }     / expected!("`where`")
+        rule t_eq()        = quiet!{ [(Tok::Eq, _)] }        / expected!("`=`")
+        rule t_plus()      = quiet!{ [(Tok::Plus, _)] }      / expected!("`+`")
+        rule t_minus()     = quiet!{ [(Tok::Minus, _)] }     / expected!("`-`")
+        rule t_star()      = quiet!{ [(Tok::Star, _)] }      / expected!("`*`")
+        rule t_slash()     = quiet!{ [(Tok::Slash, _)] }     / expected!("`/`")
+        rule t_implies()   = quiet!{ [(Tok::Implies, _)] }   / expected!("`==>`")
+        rule t_iff()       = quiet!{ [(Tok::Iff, _)] }       / expected!("`<==>`")
+        rule t_turnstile() = quiet!{ [(Tok::Turnstile, _)] } / expected!("`|-`")
+        rule t_arrow()     = quiet!{ [(Tok::Arrow, _)] }     / expected!("`->`")
+        rule t_fat_arrow() = quiet!{ [(Tok::FatArrow, _)] }  / expected!("`=>`")
+        rule t_dotdot()    = quiet!{ [(Tok::DotDot, _)] }    / expected!("`..`")
+        rule t_colon()     = quiet!{ [(Tok::Colon, _)] }     / expected!("`:`")
+        rule t_comma()     = quiet!{ [(Tok::Comma, _)] }     / expected!("`,`")
+        rule t_dot()       = quiet!{ [(Tok::Dot, _)] }       / expected!("`.`")
+        rule t_pipe()      = quiet!{ [(Tok::Pipe, _)] }      / expected!("`|`")
+        rule t_lparen()    = quiet!{ [(Tok::LParen, _)] }    / expected!("`(`")
+        rule t_rparen()    = quiet!{ [(Tok::RParen, _)] }    / expected!("`)`")
+        rule t_lbrace()    = quiet!{ [(Tok::LBrace, _)] }    / expected!("`{`")
+        rule t_rbrace()    = quiet!{ [(Tok::RBrace, _)] }    / expected!("`}`")
+        rule t_lbracket()  = quiet!{ [(Tok::LBracket, _)] }  / expected!("`[`")
+        rule t_rbracket()  = quiet!{ [(Tok::RBracket, _)] }  / expected!("`]`")
+
+        // ── module / items ───────────────────────────────────────────────
+        pub rule module() -> Module
+            = items:item()* ![_] { Module { items } }
+
+        rule item() -> Item
+            = k_sort() n:ident() { Item::Sort(n) }
+            / k_const() n:ident() t_colon() t:type_() { Item::Const(n, t) }
+            / def_item()
+            / fn_decl()
+            / data_item()
+            / k_axiom() n:ident()? t_colon() b:block_body() { Item::Axiom(n, b) }
+            / k_assume() n:ident()? t_colon() b:block_body() { Item::Assume(n, b) }
+            / k_goal() n:ident()? t_colon() b:goal_body() { Item::Goal(n, b) }
+            / k_theorem() n:ident() t_colon() b:block_body() { Item::Theorem(n, b) }
+            / import_item()
+            / relation_item()
+            / i:instance_decl() { Item::Instance(i) }
+
+        rule rec_prefix() -> bool = k_rec() { true } / { false }
+        rule overlap_prefix() -> bool = k_overlap() { true } / { false }
+
+        // `[rec] fn f(…): U [decreases […]] [= body] { and fn g(…) … }`.
+        // `rec` is a PREFIX on `fn` (or `def`), not an item of its own.
+        rule fn_decl() -> Item
+            = r:rec_prefix() k_fn() s:fn_sig() m:mutual_fn()* { fn_item(r, s, m) }
+
+        // `[rec] def f(…): U = body` — `fn` with a MANDATORY body (a definition
+        // is never a bare signature). Prints back as `fn`.
+        rule def_item() -> Item
+            = r:rec_prefix() k_def() s:fn_sig() {?
+                if s.4.is_none() { Err("`= body` (a `def` always has a body)") }
+                else { Ok(fn_item(r, s, Vec::new())) }
+            }
+
+        rule fn_sig() -> FnSig
+            = name:ident() t_lparen() ps:(param_group() ** t_comma()) t_rparen() t_colon() ret:type_()
+              dec:decreases()? body:(t_eq() b:term() { b })?
+              { (name, ps, ret, dec, body) }
+
+        rule decreases() -> Term
+            = k_decreases() t_lbracket() t:term() t_rbracket() { t }
+
+        // The keyword after `and` is REQUIRED (`and fn g(…)`); `and rec` gets
+        // its own diagnostic since `rec` marks the whole group, on its first
+        // member.
+        rule mutual_fn() -> FnSig
+            = k_and() k_fn() s:fn_sig() { s }
+            / k_and() k_rec() {? Err("`rec` on the FIRST member of a mutual group (it covers all of them)") }
+
+        rule data_item() -> Item
+            = k_data() n:ident() cs:(t_eq() c:(ctor() ++ t_pipe())? { c.unwrap_or_default() })?
+              m:(k_and() n:ident() t_eq() c:(ctor() ++ t_pipe())? { (n, c.unwrap_or_default()) })*
+              { Item::Data { name: n, ctors: cs.unwrap_or_default(), mutual: m } }
+
+        rule ctor() -> Ctor
+            = n:ident() fs:(t_lparen() f:(ctor_field() ** t_comma()) t_rparen() { f })?
+              { (n, fs.unwrap_or_default()) }
+
+        // `sel: Type` (a named selector) or a positional `Type`.
+        rule ctor_field() -> (Option<String>, Type)
+            = n:ident() t_colon() t:type_() { (Some(n), t) }
+            / t:type_() { (None, t) }
+
+        rule import_item() -> Item
+            = k_import() p:(ident() ++ t_dot()) a:(k_as() x:ident() { x })?
+              o:(t_lbrace() n:(ident() ++ t_comma()) t_rbrace() { n })? {?
+                if a.is_some() && o.is_some() {
+                    Err("either `as <alias>` or `{ names }` on an import, not both")
+                } else {
+                    Ok(Item::Import(Import { path: p, alias: a, only: o }))
+                }
+            }
+
+        rule relation_item() -> Item
+            = k_relation() name:ident() t_lparen() params:(ident() ** t_comma()) t_rparen()
+              fundeps:fundep()* t_lbrace() members:member()* t_rbrace()
+              { Item::Relation(RelationDecl { name, params, fundeps, members }) }
+
+        rule fundep() -> Fundep
+            = t_pipe() from:(ident() ++ t_comma()) t_arrow() to:(ident() ++ t_comma())
+              { Fundep { from, to } }
+
+        rule member() -> Member
+            = k_fn() name:ident() t_lparen() params:(param_group() ** t_comma()) t_rparen()
+              t_colon() ret:type_() body:(t_eq() b:term() { b })?
+              { Member::Fn(MethodDecl { name, params, ret, body }) }
+            / i:instance_decl() { Member::Instance(Box::new(i)) }
+
+        rule instance_decl() -> InstanceDecl
+            = o:overlap_prefix() k_instance() name:ident() t_colon() relation:ident()
+              t_lparen() type_args:(type_() ++ t_comma()) t_rparen()
+              where_clause:(k_where() w:term() { w })?
+              t_lbrace() members:member()* t_rbrace()
+              { InstanceDecl { overlap: o, name, relation, type_args, where_clause, members } }
+
+        // ── blocks (axiom / assume / theorem / goal bodies) ──────────────
+        rule block_body() -> Term
+            = first:term() rest:block_more() {
+                let mut ts = vec![first];
+                ts.extend(rest);
+                and_chain(ts)
+            }
+
+        // A block continues while the next token can begin a term. Item
+        // keywords, `,`, `|-`, `)`, `}` and the end of input stop it.
+        rule block_more() -> Vec<Term>
+            = (&starts_term() t:term() { t })*
+
+        rule starts_term()
+            = quiet!{ [(Tok::Ident(_) | Tok::Int(_) | Tok::Real(_) | Tok::True | Tok::False
+                       | Tok::LParen | Tok::Not | Tok::Minus | Tok::Forall | Tok::Exists
+                       | Tok::Let | Tok::If | Tok::Match, _)] }
+            / expected!("a term")
+
+        // A goal body: a sequent `H1, …, Hk |- G` (→ `(∧ H) ==> G`), or a block.
+        rule goal_body() -> Term
+            = first:term() tail:(
+                  hs:(t_comma() h:term() { h })* t_turnstile() g:term() rest:block_more()
+                      { (hs, Some((g, rest))) }
+                / rest:block_more() { (rest, None) }
+              ) {
+                match tail {
+                    (hs, Some((g, rest))) => {
+                        let mut hyps = vec![first];
+                        hyps.extend(hs);
+                        let mut concl = vec![g];
+                        concl.extend(rest);
+                        Term::Bin(
+                            BinOp::Implies,
+                            Box::new(and_chain(hyps)),
+                            Box::new(and_chain(concl)),
+                        )
+                    }
+                    (rest, None) => {
+                        let mut ts = vec![first];
+                        ts.extend(rest);
+                        and_chain(ts)
+                    }
+                }
+            }
+
+        // ── types ────────────────────────────────────────────────────────
+        // `T -> U` is right-associative.
+        rule type_() -> Type
+            = a:type_atom() c:(t_arrow() c:type_() { c })? {
+                match c {
+                    Some(c) => Type::Arrow(Box::new(a), Box::new(c)),
+                    None => a,
+                }
+            }
+
+        rule type_atom() -> Type
+            // `{ v : T | φ }` — a refinement type.
+            = t_lbrace() var:ident() t_colon() base:type_() t_pipe() pred:term() t_rbrace()
+              { Type::Refine { var, base: Box::new(base), pred: Box::new(pred) } }
+            // `( T )` — to write an arrow DOMAIN: `(A -> B) -> C`.
+            / t_lparen() t:type_() t_rparen() { t }
+            / n:ident() a:(t_lparen() a:(type_arg() ++ t_comma()) t_rparen() { a })? {
+                match a {
+                    Some(args) => Type::App(n, args),
+                    None => Type::Name(n),
+                }
+            }
+
+        // A parametric-sort ARGUMENT: a numeral (the `7` of `GF(7)`, carried as
+        // `Type::Name("7")` for the elaborator to validate) or a nested type.
+        rule type_arg() -> Type
+            = s:int_lit() { Type::Name(s) }
+            / type_()
+
+        // ── terms ────────────────────────────────────────────────────────
+        pub rule term() -> Term = iff()
+
+        rule iff() -> Term
+            = l:implies() r:(t_iff() x:implies() { x })* {
+                r.into_iter().fold(l, |a, b| Term::Bin(BinOp::Iff, Box::new(a), Box::new(b)))
+            }
+
+        // right-associative
+        rule implies() -> Term
+            = l:or() r:(t_implies() x:implies() { x })? {
+                match r {
+                    Some(r) => Term::Bin(BinOp::Implies, Box::new(l), Box::new(r)),
+                    None => l,
+                }
+            }
+
+        rule or() -> Term
+            = l:and() r:(k_or() x:and() { x })* {
+                r.into_iter().fold(l, |a, b| Term::Bin(BinOp::Or, Box::new(a), Box::new(b)))
+            }
+
+        // `and` followed by `fn`/`rec` is NOT a conjunction: it is the next
+        // member of a mutual `fn` group, handled at item level. That is the one
+        // lookahead the term grammar needs (see the long note in `parser_rd`
+        // on why a wider rule broke 56 corpus files).
+        rule and() -> Term
+            = l:cmp() r:(k_and() !(k_fn() / k_rec()) x:cmp() { x })* {
+                r.into_iter().fold(l, |a, b| Term::Bin(BinOp::And, Box::new(a), Box::new(b)))
+            }
+
+        rule cmp() -> Term
+            = first:add() rest:(op:cmp_op() x:add() { (op, x) })* { cmp_chain(first, rest) }
+
+        rule cmp_op() -> BinOp
+            = quiet!{
+                  [(Tok::Eq, _)] { BinOp::Eq }
+                / [(Tok::Ne, _)] { BinOp::Ne }
+                / [(Tok::Le, _)] { BinOp::Le }
+                / [(Tok::Lt, _)] { BinOp::Lt }
+                / [(Tok::Ge, _)] { BinOp::Ge }
+                / [(Tok::Gt, _)] { BinOp::Gt }
+              }
+            / expected!("a comparison operator")
+
+        rule add() -> Term
+            = first:mul() rest:(op:add_op() x:mul() { (op, x) })* { left_fold(first, rest) }
+        rule add_op() -> BinOp
+            = t_plus() { BinOp::Add } / t_minus() { BinOp::Sub }
+
+        rule mul() -> Term
+            = first:unary() rest:(op:mul_op() x:unary() { (op, x) })* { left_fold(first, rest) }
+        rule mul_op() -> BinOp
+            = t_star() { BinOp::Mul } / t_slash() { BinOp::Div }
+
+        rule unary() -> Term
+            = k_not() u:unary() { Term::Not(Box::new(u)) }
+            / t_minus() u:unary() { Term::Neg(Box::new(u)) }
+            // quantifiers / let bind loosest but may appear in operand position
+            // (`not exists x. P`, `a and forall y. Q`); the body is a full `term`.
+            / k_forall() bs:binders() t_dot() body:term() ts:triggers()
+              { Term::Forall(bs, Box::new(body), ts) }
+            / k_exists() bs:binders() t_dot() body:term() ts:triggers()
+              { Term::Exists(bs, Box::new(body), ts) }
+            / k_let() x:ident() t_eq() e:term() k_in() b:term()
+              { Term::Let(x, Box::new(e), Box::new(b)) }
+            // `else` is mandatory: an `if` is an expression and denotes a value.
+            / k_if() c:term() k_then() a:term() k_else() b:term()
+              { Term::If(Box::new(c), Box::new(a), Box::new(b)) }
+            // `match e { pat (if g)? => body, … }` — optional trailing comma.
+            / k_match() s:term() t_lbrace() arms:(arm() ++ t_comma()) t_comma()? t_rbrace()
+              { Term::Match(Box::new(s), arms) }
+            // `solve G by [:] L`.
+            / k_solve() g:term() k_by() t_colon()? l:term()
+              { Term::SolveBy(Box::new(g), Box::new(l)) }
+            / k_rec() k_fn() l:lambda(true) { l }
+            / k_fn() l:lambda(false) { l }
+            / app()
+
+        rule lambda(rec: bool) -> Term
+            = name:ident()? t_lparen() params:(param_group() ** t_comma()) t_rparen()
+              t_colon() ret:type_() t_eq() body:term()
+              { Term::Lam { name, params, ret, body: Box::new(body), rec } }
+
+        rule app() -> Term
+            = n:ident() a:call_args()? {
+                match a {
+                    Some(a) => Term::Call(n, a),
+                    None => Term::Var(n),
+                }
+            }
+            / s:int_lit() { Term::IntLit(s) }
+            / s:real_lit() { Term::RealLit(s) }
+            / k_true() { Term::Bool(true) }
+            / k_false() { Term::Bool(false) }
+            / t_lparen() t:term() t_rparen() cs:call_args()* {
+                cs.into_iter().fold(t, |t, a| Term::App(Box::new(t), a))
+            }
+
+        rule call_args() -> Vec<Term>
+            = t_lparen() a:(term() ** t_comma()) t_rparen() { a }
+
+        // `trigger pat` or `trigger { p1, p2 }`; patterns parse at the
+        // application level so a following operator is left to the enclosing
+        // context.
+        rule triggers() -> Vec<Vec<Term>>
+            = (k_trigger() p:trigger_pats() { p })*
+        rule trigger_pats() -> Vec<Term>
+            = t_lbrace() ps:(app() ++ t_comma()) t_rbrace() { ps }
+            / p:app() { vec![p] }
+
+        rule arm() -> Arm
+            = pattern:pattern() guard:(k_if() g:term() { g })? t_fat_arrow() body:term()
+              { Arm { pattern, guard, body } }
+
+        // A flat pattern: `_`, a bare name (binder or nullary ctor — resolved in
+        // the elaborator), `C(x, _, …)`, a literal, or `true`/`false`.
+        rule pattern() -> Pattern
+            = k_true() { Pattern::Bool(true) }
+            / k_false() { Pattern::Bool(false) }
+            / s:int_lit() { Pattern::IntLit(s) }
+            / s:real_lit() { Pattern::RealLit(s) }
+            / n:ident() a:(t_lparen() a:(pat_arg() ++ t_comma()) t_rparen() { a })? {
+                match a {
+                    Some(args) => Pattern::Ctor(n, args),
+                    None if n == "_" => Pattern::Wild,
+                    None => Pattern::Bind(n),
+                }
+            }
+        rule pat_arg() -> PatArg
+            = n:ident() { if n == "_" { PatArg::Wild } else { PatArg::Bind(n) } }
+
+        // ── binders ──────────────────────────────────────────────────────
+        rule binders() -> Vec<Binder>
+            = binder() ++ t_comma()
+
+        rule binder() -> Binder
+            // an IMAGE binder `{ y = e | c }` — the `=` tells it from the
+            // refinement binder `{ names : T | φ }`.
+            = t_lbrace() y:ident() t_eq() e:term() t_pipe() c:term() t_rbrace() {
+                Binder {
+                    names: vec![y],
+                    ty: Type::Name("_".to_string()),
+                    constraint: None,
+                    range: None,
+                    refinement: None,
+                    image: Some((Box::new(e), Box::new(c))),
+                }
+            }
+            // a REFINEMENT-type group `{ names : T | φ }`.
+            / t_lbrace() names:ident()+ t_colon() ty:type_() t_pipe() p:term() t_rbrace() {
+                Binder {
+                    names,
+                    ty,
+                    constraint: None,
+                    range: None,
+                    refinement: Some(Box::new(p)),
+                    image: None,
+                }
+            }
+            // a parenthesised group `(names: T)` with an optional inline
+            // constraint `op rhs`.
+            / t_lparen() names:ident()+ t_colon() ty:type_() t_rparen()
+              c:(op:cmp_op() r:add() { (op, Box::new(r)) })? {
+                Binder { names, ty, constraint: c, range: None, refinement: None, image: None }
+            }
+            // a bounded range `x in lo..hi`.
+            / x:ident() k_in() lo:add() t_dotdot() hi:add() {
+                Binder {
+                    names: vec![x],
+                    ty: Type::Name("Int".to_string()),
+                    constraint: None,
+                    range: Some((Box::new(lo), Box::new(hi))),
+                    refinement: None,
+                    image: None,
+                }
+            }
+            // the plain form `names: T`.
+            / names:ident()+ t_colon() ty:type_() {
+                Binder { names, ty, constraint: None, range: None, refinement: None, image: None }
+            }
+
+        rule param_group() -> (Vec<String>, Type)
+            = names:ident()+ t_colon() t:type_() { (names, t) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser_rd;
+    use crate::printer::print_module;
+
+    fn corpus() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.local-replies-from/verus-fork/corpus-2026-07-04-lukb-per-obligation");
+        let mut out = Vec::new();
+        fn walk(d: &std::path::Path, out: &mut Vec<(String, String)>) {
+            let Ok(rd) = std::fs::read_dir(d) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "lukb") {
+                    if let Ok(s) = std::fs::read_to_string(&p) {
+                        out.push((p.display().to_string(), s));
+                    }
+                }
+            }
+        }
+        walk(&root, &mut out);
+        out.sort();
+        out
+    }
+
+    /// The PEG and the old recursive-descent parser agree on every corpus file:
+    /// same AST, and the AST survives a print/parse round trip.
+    #[test]
+    fn peg_matches_recursive_descent_on_the_corpus() {
+        let files = corpus();
+        if files.is_empty() {
+            eprintln!("(corpus absent — differential skipped)");
+            return;
+        }
+        for (name, src) in &files {
+            let new = parse(src).unwrap_or_else(|e| panic!("{name}: PEG rejected: {e}"));
+            let old = parser_rd::parse(src).unwrap_or_else(|e| panic!("{name}: oracle rejected: {e}"));
+            assert_eq!(new, old, "{name}: ASTs differ");
+            let again = parse(&print_module(&new)).unwrap_or_else(|e| panic!("{name}: reprint: {e}"));
+            let again_old = parser_rd::parse(&print_module(&old)).unwrap();
+            assert_eq!(again, again_old, "{name}: reprint read differently");
+            assert_eq!(new, again, "{name}: print/parse round trip");
+        }
+    }
+
+    /// Cut every corpus file at every token boundary: both parsers must accept
+    /// or reject together, and agree on the AST whenever both accept.
+    ///
+    /// A sample by default (a failing parse is slow in a debug build); run the
+    /// full sweep with `-- --ignored`.
+    #[test]
+    fn peg_and_oracle_agree_on_every_token_prefix() {
+        prefix_sweep(31, 97);
+    }
+
+    #[test]
+    #[ignore = "full sweep: minutes in a debug build"]
+    fn peg_and_oracle_agree_on_every_token_prefix_full() {
+        prefix_sweep(7, 3);
+    }
+
+    fn prefix_sweep(file_step: usize, tok_step: usize) {
+        let files = corpus();
+        let mut checked = 0usize;
+        for (name, src) in files.iter().step_by(file_step) {
+            let toks = lex(src).unwrap();
+            for k in (0..toks.len()).step_by(tok_step) {
+                let cut = toks[k].1;
+                let prefix = &src[..cut];
+                let (n, o) = (parse(prefix), parser_rd::parse(prefix));
+                match (&n, &o) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{name}@{cut}: ASTs differ"),
+                    (Err(_), Err(_)) => {}
+                    _ => panic!("{name}@{cut}: accept/reject disagreement\nnew={n:?}\nold={o:?}"),
+                }
+                checked += 1;
+            }
+        }
+        eprintln!("{checked} prefixes agreed");
+    }
 }

@@ -42,6 +42,16 @@ pub enum Tok {
     // case analysis `match e { pat => body, … }`
     Match,
     Decreases,
+    // theorem-package / type-relation items (hard keywords; an identifier that
+    // spells one is written in backticks, which the printer does automatically)
+    Def,
+    Theorem,
+    Import,
+    As,
+    Relation,
+    Instance,
+    Overlap,
+    Where,
     // identifiers + numerals
     Ident(String),
     Int(String),
@@ -102,6 +112,14 @@ fn keyword(s: &str) -> Option<Tok> {
         "else" => Tok::Else,
         "match" => Tok::Match,
         "decreases" => Tok::Decreases,
+        "def" => Tok::Def,
+        "theorem" => Tok::Theorem,
+        "import" => Tok::Import,
+        "as" => Tok::As,
+        "relation" => Tok::Relation,
+        "instance" => Tok::Instance,
+        "overlap" => Tok::Overlap,
+        "where" => Tok::Where,
         _ => return None,
     })
 }

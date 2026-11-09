@@ -23,6 +23,9 @@
 //!   `data` (`… and B = …` for a mutual group), and
 //!   `axiom`/`assume`/`goal` (the name is optional); a `goal`'s body may be a
 //!   sequent `H1, …, Hk |- G` (desugared to `(H1 ∧ … ∧ Hk) ==> G`).
+//!   Also parsed (grammar only; elaboration refuses them for now): `def`,
+//!   `theorem`, `import`, `relation`, and nested `instance` — see
+//!   `docs/design/LUKB_SUCCESSOR_SURFACE.md` §12.
 //! - **Types:** named sorts, parametric `F(T, …)`, **function types** `T -> U`
 //!   (right-associative; `(A -> B) -> C` parenthesises an arrow domain), and
 //!   **refinement types `{v: T | φ}`** in type position (const / fn-param /
@@ -71,6 +74,8 @@ pub mod elab;
 pub mod error;
 pub mod lexer;
 pub mod parser;
+#[cfg(test)]
+mod parser_rd;
 pub mod printer;
 pub mod promote;
 pub mod verdict;

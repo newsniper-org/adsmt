@@ -161,7 +161,124 @@ fn print_item(out: &mut String, it: &Item) {
         Item::Axiom(n, t) => print_keyed(out, "axiom", n, t),
         Item::Assume(n, t) => print_keyed(out, "assume", n, t),
         Item::Goal(n, t) => print_keyed(out, "goal", n, t),
+        Item::Theorem(n, t) => {
+            out.push_str("theorem ");
+            id(out, n);
+            out.push_str(": ");
+            print_term(out, t, 0);
+        }
+        Item::Import(i) => {
+            out.push_str("import ");
+            for (k, seg) in i.path.iter().enumerate() {
+                if k > 0 {
+                    out.push('.');
+                }
+                id(out, seg);
+            }
+            if let Some(a) = &i.alias {
+                out.push_str(" as ");
+                id(out, a);
+            }
+            if let Some(names) = &i.only {
+                out.push_str(" { ");
+                for (k, n) in names.iter().enumerate() {
+                    if k > 0 {
+                        out.push_str(", ");
+                    }
+                    id(out, n);
+                }
+                out.push_str(" }");
+            }
+        }
+        Item::Relation(r) => {
+            out.push_str("relation ");
+            id(out, &r.name);
+            out.push('(');
+            print_names(out, &r.params);
+            out.push(')');
+            for fd in &r.fundeps {
+                out.push_str(" | ");
+                print_names(out, &fd.from);
+                out.push_str(" -> ");
+                print_names(out, &fd.to);
+            }
+            print_members(out, &r.members, 1);
+        }
+        Item::Instance(i) => print_instance(out, i, 0),
     }
+}
+
+/// A comma-separated name list, each quoted as needed.
+fn print_names(out: &mut String, names: &[String]) {
+    for (k, n) in names.iter().enumerate() {
+        if k > 0 {
+            out.push_str(", ");
+        }
+        id(out, n);
+    }
+}
+
+fn indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("    ");
+    }
+}
+
+fn print_instance(out: &mut String, i: &InstanceDecl, depth: usize) {
+    if i.overlap {
+        out.push_str("overlap ");
+    }
+    out.push_str("instance ");
+    id(out, &i.name);
+    out.push_str(": ");
+    id(out, &i.relation);
+    out.push('(');
+    for (k, t) in i.type_args.iter().enumerate() {
+        if k > 0 {
+            out.push_str(", ");
+        }
+        print_type(out, t);
+    }
+    out.push(')');
+    if let Some(w) = &i.where_clause {
+        out.push_str(" where ");
+        print_term(out, w, 0);
+    }
+    print_members(out, &i.members, depth + 1);
+    let _ = depth;
+}
+
+/// A `{ … }` member block, one member per line at `depth`.
+fn print_members(out: &mut String, ms: &[Member], depth: usize) {
+    out.push_str(" {\n");
+    for m in ms {
+        indent(out, depth);
+        match m {
+            Member::Fn(f) => {
+                out.push_str("fn ");
+                id(out, &f.name);
+                out.push('(');
+                for (k, (names, ty)) in f.params.iter().enumerate() {
+                    if k > 0 {
+                        out.push_str(", ");
+                    }
+                    ids(out, names);
+                    out.push_str(": ");
+                    print_type(out, ty);
+                }
+                out.push_str("): ");
+                print_type(out, &f.ret);
+                if let Some(b) = &f.body {
+                    out.push_str(" = ");
+                    print_term(out, b, 0);
+                }
+            }
+            Member::Instance(i) => print_instance(out, i, depth),
+        }
+        out.push('\n');
+    }
+    indent(out, depth.saturating_sub(1));
+    out.push('}');
 }
 
 fn print_keyed(out: &mut String, kw: &str, name: &Option<String>, t: &Term) {
@@ -270,9 +387,21 @@ fn print_term(out: &mut String, t: &Term, ctx: u8) {
                 // left-assoc for most; print left at p, right at p+1 to force
                 // parens on a same-prec right child (safe over-parenthesisation
                 // only for right-nesting of left-assoc ops).
-                print_term(o, l, p);
+                // `==>` is right-associative, so it is the LEFT child that needs
+                // the parentheses; a comparison does not chain with a comparison
+                // operand (`(a = b) = c` is not `a = b = c`, which the parser
+                // reads as the conjunction `a = b and b = c`), so both children
+                // of one are printed above its level.
+                let (lp, rp) = match op {
+                    BinOp::Implies => (p + 1, p),
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        (p + 1, p + 1)
+                    }
+                    _ => (p, p + 1),
+                };
+                print_term(o, l, lp);
                 let _ = write!(o, " {} ", op_str(*op));
-                print_term(o, r, p + 1);
+                print_term(o, r, rp);
             });
         }
         Term::Call(f, args) => {

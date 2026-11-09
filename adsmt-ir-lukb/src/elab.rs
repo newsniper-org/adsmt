@@ -543,6 +543,33 @@ impl<'p> Elab<'p> {
                 let kt = self.elab_prop(t)?;
                 self.goals.push(kt);
             }
+            // Grammar-only for now: these parse and round-trip, but nothing may
+            // be ASSUMED of them. Refusing is sound; silently skipping a
+            // `theorem` (or a `relation`'s laws) would not be.
+            Item::Theorem(n, _) => {
+                return Err(unsupported(format!(
+                    "`theorem {n}` is parsed but not yet elaborated: a theorem must be \
+                     discharged by a re-checked certificate, which is not built yet"
+                )));
+            }
+            Item::Import(_) => {
+                return Err(unsupported(
+                    "`import` is parsed but not yet elaborated: theorem packages are not built yet",
+                ));
+            }
+            Item::Relation(r) => {
+                return Err(unsupported(format!(
+                    "`relation {}` is parsed but not yet elaborated",
+                    r.name
+                )));
+            }
+            Item::Instance(i) => {
+                return Err(unsupported(format!(
+                    "`instance {}` is parsed but not yet elaborated (nested instances are \
+                     lexically scoped and hierarchically named; the resolver is not built yet)",
+                    i.name
+                )));
+            }
         }
         Ok(())
     }

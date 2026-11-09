@@ -7,8 +7,11 @@ description = "The lu-kb-successor unified surface face for adsmt-ir — a non-S
 
 # A frontend, NOT the trusted core: everything it elaborates is re-checked by
 # the adsmt-ir kernel, so a face bug can only ever be *rejected*, never trusted.
-# Zero-dependency (a hand-written lexer + precedence-climbing parser).
+# The parser is a PEG (the `peg` crate, a build-time proc-macro that expands to
+# plain Rust — nothing of it is linked in at run time) over the hand-written
+# lexer's token stream.
 [dependencies]
+peg = "0.8.6"
 adsmt-ir = { path = "../adsmt-ir" }
 # the type-relation layer: Eq-gated `=` + PartialEq/UpCast-resolved cross-sort
 # unification (F2 of docs/design/EQ_ORD_UPCAST_RELATIONS.md).
