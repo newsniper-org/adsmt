@@ -59,12 +59,12 @@ fn nested_instances_are_lexically_nested_with_written_leaf_names() {
     }");
     let Item::Instance(o) = &m.items[0] else { panic!() };
     assert!(o.overlap);
-    assert_eq!((o.name.as_str(), o.relation.as_str()), ("Outer", "Processable"));
+    assert_eq!((o.name.as_str(), o.relation.as_slice()), ("Outer", &["Processable".to_string()][..]));
     assert!(o.where_clause.is_some());
     let Member::Instance(inner) = &o.members[1] else { panic!() };
     // the inner instance's relation is NOT required to be declared inside the
     // outer's relation: `Batchable` is simply another relation
-    assert_eq!((inner.name.as_str(), inner.relation.as_str()), ("Inner", "Batchable"));
+    assert_eq!((inner.name.as_str(), inner.relation.as_slice()), ("Inner", &["Batchable".to_string()][..]));
     assert!(matches!(&inner.members[1], Member::Instance(i) if i.name == "Innermost"));
 }
 
@@ -110,5 +110,53 @@ fn comparison_operands_and_left_nested_implication_print_unambiguously() {
         "axiom: forall a b c: Int. a < b < c",
     ] {
         rt(src);
+    }
+}
+
+#[test]
+fn qualified_names_need_tight_dots() {
+    // tight: one qualified name, kept as a LIST of segments
+    let m = rt("axiom: P.f(x, y) and P.Sub.c = 0");
+    let Item::Axiom(_, t) = &m.items[0] else { panic!() };
+    let s = format!("{t:?}");
+    assert!(s.contains(r#"QCall(["P", "f"]"#), "{s}");
+    assert!(s.contains(r#"QVar(["P", "Sub", "c"])"#), "{s}");
+    // qualified sort, in a binder and in an instance head / relation
+    rt("const c: P.S");
+    rt("axiom: forall x: P.S. x = x");
+    let m = rt("instance I: Pkg.Eq(Pkg.S) {\n}");
+    let Item::Instance(i) = &m.items[0] else { panic!() };
+    assert_eq!(i.relation, ["Pkg", "Eq"]);
+}
+
+#[test]
+fn a_spaced_dot_is_still_a_binder_terminator() {
+    // `forall x: Int. P(x)` is unchanged, and so are `a . b`, ranges and reals
+    let m = rt("axiom: forall x: Int. x = x");
+    assert!(matches!(&m.items[0], Item::Axiom(..)));
+    rt("axiom: forall i in 0..10. i < 10");
+    rt("axiom: 1.5 < 2.0");
+    assert!(parse("axiom: forall x: Int.x = x").is_err(),
+        "`Int.x` is a qualified name now: rejected, never silently misread");
+}
+
+#[test]
+fn a_keyword_segment_needs_backticks() {
+    // bare keyword after a dot is not a segment
+    assert!(parse("axiom: P.theorem = 0").is_err());
+    let m = rt("axiom: P.`theorem` = 0");
+    assert!(print_module(&m).contains("P.`theorem`"));
+    let m = rt("axiom: `a b`.c = 0");
+    assert!(print_module(&m).contains("`a b`.c"));
+}
+
+#[test]
+fn qualified_names_are_refused_by_elaboration_until_imports_resolve() {
+    for src in ["axiom: P.c = 0", "axiom: P.f(1) = 0", "const c: P.S"] {
+        match elaborate(src) {
+            Err(FaceError::Unsupported(m)) => assert!(m.contains("import resolution"), "{m}"),
+            Err(e) => panic!("{src}: {e}"),
+            Ok(_) => panic!("{src}: a qualified name resolved without any import"),
+        }
     }
 }

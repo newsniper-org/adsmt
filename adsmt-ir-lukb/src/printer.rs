@@ -169,12 +169,7 @@ fn print_item(out: &mut String, it: &Item) {
         }
         Item::Import(i) => {
             out.push_str("import ");
-            for (k, seg) in i.path.iter().enumerate() {
-                if k > 0 {
-                    out.push('.');
-                }
-                id(out, seg);
-            }
+            print_path(out, &i.path);
             if let Some(a) = &i.alias {
                 out.push_str(" as ");
                 id(out, a);
@@ -218,6 +213,18 @@ fn print_names(out: &mut String, names: &[String]) {
     }
 }
 
+/// A qualified name: segments joined by `.` with no whitespace, each quoted as
+/// needed (a segment spelled like a keyword, or with odd characters, is
+/// backtick-quoted, which the lexer accepts as a segment).
+fn print_path(out: &mut String, segs: &[String]) {
+    for (k, seg) in segs.iter().enumerate() {
+        if k > 0 {
+            out.push('.');
+        }
+        id(out, seg);
+    }
+}
+
 fn indent(out: &mut String, depth: usize) {
     for _ in 0..depth {
         out.push_str("    ");
@@ -231,7 +238,7 @@ fn print_instance(out: &mut String, i: &InstanceDecl, depth: usize) {
     out.push_str("instance ");
     id(out, &i.name);
     out.push_str(": ");
-    id(out, &i.relation);
+    print_path(out, &i.relation);
     out.push('(');
     for (k, t) in i.type_args.iter().enumerate() {
         if k > 0 {
@@ -294,6 +301,7 @@ fn print_keyed(out: &mut String, kw: &str, name: &Option<String>, t: &Term) {
 fn print_type(out: &mut String, ty: &Type) {
     match ty {
         Type::Name(n) => id(out, n),
+        Type::QName(q) => print_path(out, q),
         Type::App(n, args) => {
             id(out, n);
             out.push('(');
@@ -368,6 +376,18 @@ fn op_str(op: BinOp) -> &'static str {
 fn print_term(out: &mut String, t: &Term, ctx: u8) {
     match t {
         Term::Var(s) => id(out, s),
+        Term::QVar(q) => print_path(out, q),
+        Term::QCall(q, args) => {
+            print_path(out, q);
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                print_term(out, a, 0);
+            }
+            out.push(')');
+        }
         Term::IntLit(s) | Term::RealLit(s) => out.push_str(s),
         Term::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Term::Not(a) => {

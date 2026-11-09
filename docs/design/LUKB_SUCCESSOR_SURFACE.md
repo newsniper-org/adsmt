@@ -1082,9 +1082,17 @@ path   ::= NAME ("." NAME)*
 - **Elaboration refuses all four** with `Unsupported("… not yet elaborated")`:
   skipping a `theorem` or a relation's laws would be unsound by omission.
   Elaboration is the S3–S7 slices of the lu-kb design.
-- Not decided yet: qualified references at *use* sites (`P.f(x)`). The token `.`
-  also ends a quantifier binder list (`forall x: Int. P`), so a qualified name
-  needs a lexical rule (tight adjacency) that must be checked against the corpus.
+- **Qualified names** (owner decision 2026-11-09): `a.b.c` with NO whitespace
+  around the dots is ONE token (`Tok::Qual`), kept as a LIST of segments — never
+  a dot-joined string, so no user symbol can spell its way into a package's
+  namespace. A spaced `.` is the binder terminator as before (`forall x: Int. P`,
+  `a . b`, `0..10`, `1.5` are unchanged). A segment is a bare non-keyword word or
+  a backtick-quoted one (`P.`theorem``). It is an AST of its own
+  (`Term::QVar`/`QCall`, `Type::QName`, an instance's `relation`, an import
+  path). Cost: the previously-valid `forall x: Int.P(x)` (tight dot) now lexes
+  `Int.P` as a qualified name and is REJECTED, never misread; the 217-file
+  corpus has zero such uses. Elaboration refuses every qualified name until
+  imports resolve (S5).
 
 Also fixed here (pre-existing): the printer wrote `(a = b) = c` as `a = b = c`
 (read back as the conjunction `a = b and b = c`) and `(a ==> b) ==> c` as

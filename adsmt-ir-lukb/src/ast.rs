@@ -102,7 +102,8 @@ pub struct InstanceDecl {
     pub overlap: bool,
     /// The user-written leaf name.
     pub name: String,
-    pub relation: String,
+    /// The relation, possibly qualified (`Pkg.Eq`).
+    pub relation: Vec<String>,
     pub type_args: Vec<Type>,
     pub where_clause: Option<Term>,
     pub members: Vec<Member>,
@@ -135,6 +136,8 @@ pub type Ctor = (String, Vec<(Option<String>, Type)>);
 pub enum Type {
     /// `Int`, `Real`, `Bool`, `Nat`, `WNat`, or a declared sort `S`.
     Name(String),
+    /// A qualified sort `a.b`.
+    QName(Vec<String>),
     /// `F(T, …)` — a parametric/theory sort (a later slice; carried for
     /// round-tripping).
     App(String, Vec<Type>),
@@ -192,6 +195,10 @@ pub struct Binder {
 pub enum Term {
     /// A variable or 0-ary symbol.
     Var(String),
+    /// A qualified symbol `a.b` (two or more segments; see [`crate::lexer::Tok::Qual`]).
+    QVar(Vec<String>),
+    /// A call of a qualified function `a.b(args)`.
+    QCall(Vec<String>, Vec<Term>),
     /// An integer numeral (canonical decimal text).
     IntLit(String),
     /// A real/decimal numeral (canonical text).

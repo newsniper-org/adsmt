@@ -117,6 +117,11 @@ peg::parser! {
         // error lists "`:`" rather than the pattern text.
         rule ident() -> String
             = quiet!{ [(Tok::Ident(s), _)] { s.clone() } } / expected!("an identifier")
+        rule qual() -> Vec<String>
+            = quiet!{ [(Tok::Qual(q), _)] { q.clone() } } / expected!("a qualified name")
+        // a name that may be qualified: `a` is `["a"]`, `a.b.c` is `["a","b","c"]`
+        rule path() -> Vec<String>
+            = q:qual() { q } / n:ident() { vec![n] }
         rule int_lit() -> String
             = quiet!{ [(Tok::Int(s), _)] { s.clone() } } / expected!("an integer")
         rule real_lit() -> String
@@ -231,7 +236,7 @@ peg::parser! {
             / t:type_() { (None, t) }
 
         rule import_item() -> Item
-            = k_import() p:(ident() ++ t_dot()) a:(k_as() x:ident() { x })?
+            = k_import() p:path() a:(k_as() x:ident() { x })?
               o:(t_lbrace() n:(ident() ++ t_comma()) t_rbrace() { n })? {?
                 if a.is_some() && o.is_some() {
                     Err("either `as <alias>` or `{ names }` on an import, not both")
@@ -256,7 +261,7 @@ peg::parser! {
             / i:instance_decl() { Member::Instance(Box::new(i)) }
 
         rule instance_decl() -> InstanceDecl
-            = o:overlap_prefix() k_instance() name:ident() t_colon() relation:ident()
+            = o:overlap_prefix() k_instance() name:ident() t_colon() relation:path()
               t_lparen() type_args:(type_() ++ t_comma()) t_rparen()
               where_clause:(k_where() w:term() { w })?
               t_lbrace() members:member()* t_rbrace()
@@ -324,6 +329,7 @@ peg::parser! {
               { Type::Refine { var, base: Box::new(base), pred: Box::new(pred) } }
             // `( T )` — to write an arrow DOMAIN: `(A -> B) -> C`.
             / t_lparen() t:type_() t_rparen() { t }
+            / q:qual() { Type::QName(q) }
             / n:ident() a:(t_lparen() a:(type_arg() ++ t_comma()) t_rparen() { a })? {
                 match a {
                     Some(args) => Type::App(n, args),
@@ -422,7 +428,13 @@ peg::parser! {
               { Term::Lam { name, params, ret, body: Box::new(body), rec } }
 
         rule app() -> Term
-            = n:ident() a:call_args()? {
+            = q:qual() a:call_args()? {
+                match a {
+                    Some(a) => Term::QCall(q, a),
+                    None => Term::QVar(q),
+                }
+            }
+            / n:ident() a:call_args()? {
                 match a {
                     Some(a) => Term::Call(n, a),
                     None => Term::Var(n),

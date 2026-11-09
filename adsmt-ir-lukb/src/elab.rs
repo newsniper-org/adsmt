@@ -1016,13 +1016,17 @@ impl<'p> Elab<'p> {
                 self.ensure_ring_sorts(c)?;
             }
             Type::Refine { base, .. } => self.ensure_ring_sorts(base)?,
-            Type::Name(_) => {}
+            Type::Name(_) | Type::QName(_) => {}
         }
         Ok(())
     }
 
     fn elab_type(&self, ty: &Type) -> Result<K, FaceError> {
         match ty {
+            Type::QName(q) => Err(unsupported(format!(
+                "the qualified sort `{}` needs import resolution, which is not built yet",
+                q.join(".")
+            ))),
             Type::Name(n) if n == "Bool" => Ok(K::prop()),
             Type::Name(n) => match self.env.lookup(n) {
                 Some(d) if is_type0(&d.ty) => Ok(K::cnst(n.clone())),
@@ -1145,12 +1149,16 @@ impl<'p> Elab<'p> {
                 };
                 Some(S::Forall(vec![binder], Box::new(g), Vec::new()))
             }
-            Type::Name(_) | Type::App(..) => None,
+            Type::Name(_) | Type::QName(_) | Type::App(..) => None,
         }
     }
 
     fn elab_term(&mut self, ctx: &mut Vec<(String, K)>, t: &S) -> Result<K, FaceError> {
         match t {
+            S::QVar(q) | S::QCall(q, _) => Err(unsupported(format!(
+                "the qualified name `{}` needs import resolution, which is not built yet",
+                q.join(".")
+            ))),
             S::Var(name) => {
                 if let Some(pos) = ctx.iter().rposition(|(n, _)| n == name) {
                     Ok(K::bound(ctx.len() - 1 - pos))
@@ -2560,7 +2568,7 @@ fn arith_binop(env: &Env, op: BinOp, s: &K) -> Option<&'static str> {
 /// [`Elab::membership_guard`].
 fn refinement_capture(ty: &Type, names: &[&str]) -> Option<(String, String)> {
     match ty {
-        Type::Name(_) => None,
+        Type::Name(_) | Type::QName(_) => None,
         Type::App(_, args) => args.iter().find_map(|a| refinement_capture(a, names)),
         Type::Arrow(dom, cod) => {
             refinement_capture(dom, names).or_else(|| refinement_capture(cod, names))
@@ -2603,6 +2611,8 @@ fn mentions_surface(t: &S, name: &str) -> bool {
     let go = |x: &S| mentions_surface(x, name);
     match t {
         S::Var(n) => n == name,
+        S::QVar(_) => false,
+        S::QCall(_, args) => args.iter().any(&go),
         S::IntLit(_) | S::RealLit(_) | S::Bool(_) => false,
         S::Not(a) | S::Neg(a) => go(a),
         S::Bin(_, a, b) | S::SolveBy(a, b) => go(a) || go(b),
@@ -2662,7 +2672,7 @@ fn binder_mentions(b: &Binder, name: &str) -> bool {
 /// Does `name` occur free in a refinement predicate inside `ty`?
 fn type_mentions(ty: &Type, name: &str) -> bool {
     match ty {
-        Type::Name(_) => false,
+        Type::Name(_) | Type::QName(_) => false,
         Type::App(_, args) => args.iter().any(|a| type_mentions(a, name)),
         Type::Arrow(d, c) => type_mentions(d, name) || type_mentions(c, name),
         Type::Refine { var, base, pred } => {
@@ -2723,7 +2733,8 @@ impl Subst<'_> {
                     t.clone()
                 }
             }
-            S::IntLit(_) | S::RealLit(_) | S::Bool(_) => t.clone(),
+            S::IntLit(_) | S::RealLit(_) | S::Bool(_) | S::QVar(_) => t.clone(),
+            S::QCall(q, args) => S::QCall(q.clone(), args.iter().map(|a| go(a)).collect()),
             S::Not(a) => S::Not(Box::new(go(a))),
             S::Neg(a) => S::Neg(Box::new(go(a))),
             S::Bin(op, a, b) => S::Bin(*op, Box::new(go(a)), Box::new(go(b))),
@@ -2759,7 +2770,7 @@ impl Subst<'_> {
 
     fn ty(&self, ty: &Type) -> Type {
         match ty {
-            Type::Name(_) => ty.clone(),
+            Type::Name(_) | Type::QName(_) => ty.clone(),
             Type::App(n, args) => Type::App(n.clone(), args.iter().map(|a| self.ty(a)).collect()),
             Type::Arrow(d, c) => Type::Arrow(Box::new(self.ty(d)), Box::new(self.ty(c))),
             Type::Refine { var, base, pred } => {
@@ -2979,7 +2990,8 @@ fn names_in(t: &S, acc: &mut HashSet<String>) {
         S::Var(n) => {
             acc.insert(n.clone());
         }
-        S::IntLit(_) | S::RealLit(_) | S::Bool(_) => {}
+        S::IntLit(_) | S::RealLit(_) | S::Bool(_) | S::QVar(_) => {}
+        S::QCall(_, args) => args.iter().for_each(|a| names_in(a, acc)),
         S::Not(a) | S::Neg(a) => names_in(a, acc),
         S::Bin(_, a, b) | S::SolveBy(a, b) => {
             names_in(a, acc);
@@ -3062,7 +3074,7 @@ fn binder_names_in(b: &Binder, acc: &mut HashSet<String>) {
 
 fn type_names_in(ty: &Type, acc: &mut HashSet<String>) {
     match ty {
-        Type::Name(_) => {}
+        Type::Name(_) | Type::QName(_) => {}
         Type::App(_, args) => args.iter().for_each(|a| type_names_in(a, acc)),
         Type::Arrow(d, c) => {
             type_names_in(d, acc);
@@ -3110,7 +3122,7 @@ fn collect_pred_params(
     pb: &mut Vec<Type>,
 ) -> Result<(), FaceError> {
     match ty {
-        Type::Name(_) => Ok(()),
+        Type::Name(_) | Type::QName(_) => Ok(()),
         Type::App(_, args) => {
             for a in args {
                 collect_pred_params(a, pn, pb)?;
@@ -3152,6 +3164,12 @@ fn collect_ticks(t: &S, acc: &mut Vec<String>) {
     };
     match t {
         S::Var(n) => push(n, acc),
+        S::QVar(_) => {}
+        S::QCall(_, args) => {
+            for a in args {
+                collect_ticks(a, acc);
+            }
+        }
         S::Call(f, args) => {
             push(f, acc);
             for a in args {

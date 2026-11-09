@@ -53,6 +53,12 @@ pub enum Tok {
     Where,
     // identifiers + numerals
     Ident(String),
+    /// A QUALIFIED name `a.b.c`: two or more segments joined by `.` with NO
+    /// whitespace around the dots. `forall x: Int. P` (spaced) is unaffected; a
+    /// spaced `a . b` is `a`, `.`, `b`. A segment is a bare non-keyword word or a
+    /// backtick-quoted one. The segments stay a LIST — never a dot-joined string,
+    /// so no user symbol can spell its way into a package's namespace.
+    Qual(Vec<String>),
     Int(String),
     Real(String),
     // operators / punctuation
@@ -159,6 +165,50 @@ pub fn ident_needs_quote(s: &str) -> bool {
     !bare || keyword(s).is_some()
 }
 
+/// Push the name `head` that ends just before `*i`; if tightly-joined `.seg`
+/// segments follow (no whitespace on either side of a `.`, and the dot is not
+/// the start of `..`), consume them and push one [`Tok::Qual`] instead.
+fn push_name(out: &mut Vec<(Tok, usize)>, head: String, start: usize, src: &str, i: &mut usize) {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut segs = vec![head];
+    loop {
+        if !(*i + 1 < n && b[*i] == b'.') {
+            break;
+        }
+        let c = b[*i + 1] as char;
+        if c == '`' {
+            let mut j = *i + 2;
+            while j < n && b[j] != b'`' {
+                j += 1;
+            }
+            if j >= n {
+                break; // unterminated: let the main loop report it
+            }
+            segs.push(src[*i + 2..j].to_string());
+            *i = j + 1;
+        } else if is_ident_start(c) {
+            let mut j = *i + 1;
+            while j < n && is_ident_cont(b[j] as char) {
+                j += 1;
+            }
+            let w = &src[*i + 1..j];
+            if keyword(w).is_some() {
+                break; // a keyword is not a bare segment; quote it with backticks
+            }
+            segs.push(w.to_string());
+            *i = j;
+        } else {
+            break;
+        }
+    }
+    if segs.len() == 1 {
+        out.push((Tok::Ident(segs.pop().expect("one segment")), start));
+    } else {
+        out.push((Tok::Qual(segs), start));
+    }
+}
+
 /// Tokenize `src` into `(token, byte_offset)` pairs.
 pub fn lex(src: &str) -> Result<Vec<(Tok, usize)>, FaceError> {
     let b = src.as_bytes();
@@ -192,8 +242,9 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, usize)>, FaceError> {
             if j >= n {
                 return Err(parse_err(start, "unterminated quoted identifier (`)".to_string()));
             }
-            out.push((Tok::Ident(src[i + 1..j].to_string()), start));
+            let head = src[i + 1..j].to_string();
             i = j + 1; // consume the closing backtick
+            push_name(&mut out, head, start, src, &mut i);
             continue;
         }
         // generic predicate parameter `'p` — a single quote followed by an
@@ -329,8 +380,11 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, usize)>, FaceError> {
                 j += 1;
             }
             let word = &src[i..j];
-            out.push((keyword(word).unwrap_or_else(|| Tok::Ident(word.to_string())), start));
             i = j;
+            match keyword(word) {
+                Some(k) => out.push((k, start)),
+                None => push_name(&mut out, word.to_string(), start, src, &mut i),
+            }
             continue;
         }
         return Err(parse_err(start, format!("unexpected character `{c}`")));
