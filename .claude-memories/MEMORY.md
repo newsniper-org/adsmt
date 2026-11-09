@@ -85,7 +85,19 @@
 - [엔진 알고리즘 캠페인](engine_algorithmics_campaign.md) — 1차분 종결(D1+E1+S+E2a+R, 원장 158 상호정본) + #428 CLOSED(oxiz b191c71, clause-id-recycle 4번째 재발 + 검증중 발견한 더 심각한 eq-trichotomy false-SAT 동시 수정, 원장 159 회귀0-vs-manifest, 행-단위 churn 정직 공개); 후속 풀 = 작업-바운드 방출, find-호출량 캐싱, V1 replay, #426/#427, Dt-as-App
 - [MaxSAT 통합 분석](maxsat_integration_analysis.md) — oxiz-opt(16.6k LoC RC2/MaxRes/OMT/SMT-LIB)이 이미 있으나 optional-미배선+3 red 테스트(pmres/sortmax wrong-answer, 국소수정); adsmt 표면 전무; ENABLED-BY: ASP weak-constraints=lex MaxSMT, weighted-abduction=weighted-partial-MaxSAT(설계-확정, 백엔드 없음); 병렬 트랙 P0(수정+default결정)→P1(CLI+differential)→P2(adsmt+ASP)→P3(abduction); 잘못된 최적값=soundness-class
 - [Challenges must use adsmt](feedback_challenges_must_use_adsmt.md) — attack "도전과제" lists with adsmt as verifier+attacker, write up as Typst article in .reports/
+- [Name-collision bug class](feedback_name_collision_bug_class.md) — a rule keyed on a symbol NAME instead of the term's SORT is a false-unsat class; the differential must GENERATE collisions (dt_collision_gen.py)
 - [pop-scrub cache bug class](feedback_pop_scrub_cache_bug_class.md) — recurred 3x same session (binary_graph, clause-id-recycle, dt_var_constructors): audit any assert-time-populated cache for trail-undo on pop()
 - [Isabelle 로컬 설치는 패치본](isabelle_local_install.md) — /opt/isabelle은 업스트림 아님; 소스+패치는 ~/packaging-isabelle/isabelle/, 시스템 Scala3.8.4+JDK26 사용(`scala`/`scalac` 이름은 없음)
 - [isabelle-gst 2026-RC0 포트](isabelle_gst_port.md) — 포트+예제+AFP 준비 완료(문서 238쪽/오류 0); 남은 블로커는 LICENSE 부재 = 저작권자 결정, 이메일 초안 in-repo; 함정 3종
 - [isabelle-doc-framework](isabelle_doc_framework.md) — isast(unist 방언) 도구모음, 로컬 전용(원격 미정); Stage 2 완료 82/82, PIDE/markup은 소스 복사본이 아님
+- [Workflow resume = call-order prefix cache](feedback_workflow_resume_prefix_cache.md) — interrupted pipeline workflow 재개 시 완료 에이전트가 재실행됨; 저널에서 상태 추출 후 연속 스크립트 작성
+- [Scratchpad is shared with agents](feedback_scratchpad_shared_with_agents.md) — 세션 scratchpad는 서브에이전트가 지울 수 있음; 오너 스크립트/기준선/판정 JSON은 ~/.cache/ad1-owner/ 에; 에이전트 빌드·scratch는 외장 /run/media/ybi/6ee5…/.cache/ad1-wf/ (/home 디스크 고갈)
+- [OxiZ 위임 기본 OFF (2026-10-11)](oxiz_delegation_opt_in.md) — 오너 결정: ADSMT_DELEGATE=1 옵트인, NO_DELEGATION 우선; 위임 측정은 반드시 옵트인
+- [Delete dead caches at once](feedback_delete_dead_caches.md) — 오너 규칙 2026-10-25: 끝난 워크플로 역할의 target 디렉터리는 결과 추출 직후 즉시 삭제(공유 target·데이터·비AD1 캐시는 유지)
+- [Gate policy: soundness-only must](feedback_gate_policy_soundness_only.md) — 오너 2026-10-30: must=건전성만, 성능=허용치 지표(기본 집계 +5%), 잃은 답=건별 오너 검토; 모호 영역은 답 안 잃는 범위에서 무조건 기권, 잃는 경우 건별 검토
+- [외부 특화 솔버 연동 (오너 2026-10-31)](external_solver_integration.md) — 최대한 빨리; 동기=성능·기능·잃은 답; 3등급(모델/검사가능 인증서/힌트 전용); rIC3 포함
+- [Theorem packages: theorem only (오너 2026-11-07)](theorem_package_decision.md) — postulate/cite 불허; import는 인증서 재검사; lukb에 아직 미구현, Nat->Int 주입 결함 선행
+- [Nested instance: 어휘적 범위 + 계층 이름공간 (오너 2026-11-07)](nested_instance_decision.md) — 평탄화 불채택; 파서만 있음, adsmt-class 범위 규칙·딕셔너리 인코딩·lowering 미구현
+- [Definition vs axiom: 더 엄격히 구분 (오너 2026-11-07)](definition_vs_axiom_decision.md) — axiom==assume, 정제/계약이 숨은 공리; lukb 설계 워크플로 입력
+- [SAT solver 참고 논문 5편 (2026-11-08)](sat_solver_papers_2026_11.md) — arXiv 2605.09347/2605.15002/2605.28220/2608.24255/2501.07457, 미독
+- [파서는 PEG 선호 (오너 2026-11-09)](feedback_prefer_peg_parsers.md) — peg 0.8.6; lukb 파서 재작성 완료, 손파서는 테스트 오라클로 보존
