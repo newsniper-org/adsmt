@@ -23,8 +23,7 @@
 //!   `data` (`… and B = …` for a mutual group), and
 //!   `axiom`/`assume`/`goal` (the name is optional); a `goal`'s body may be a
 //!   sequent `H1, …, Hk |- G` (desugared to `(H1 ∧ … ∧ Hk) ==> G`).
-//!   Also parsed (grammar only; elaboration refuses them for now): `def`,
-//!   `theorem`, `import`, `relation`, and nested `instance` — see
+//!   Also parsed (grammar only; elaboration refuses them for now): `theorem`, `import`, `relation`, and nested `instance` — see
 //!   `docs/design/LUKB_SUCCESSOR_SURFACE.md` §12.
 //! - **Types:** named sorts, parametric `F(T, …)`, **function types** `T -> U`
 //!   (right-associative; `(A -> B) -> C` parenthesises an arrow domain), and

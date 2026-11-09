@@ -1,4 +1,4 @@
-//! The theorem-package / type-relation item grammar: `def`, `theorem`,
+//! The theorem-package / type-relation item grammar: `theorem`,
 //! `import`, `relation`, and (nested) `instance`. Grammar only — none of these
 //! is elaborated yet, and elaboration must REFUSE rather than skip them.
 
@@ -18,16 +18,6 @@ fn theorem_has_a_required_name() {
     let m = rt("theorem t1: forall x: Int. x + 0 = x");
     assert!(matches!(&m.items[0], Item::Theorem(n, _) if n == "t1"));
     assert!(parse("theorem: true").is_err(), "an anonymous theorem has no name to be referred by");
-}
-
-#[test]
-fn def_is_fn_with_a_mandatory_body() {
-    let d = rt("def double(x: Int): Int = x + x");
-    let f = rt("fn double(x: Int): Int = x + x");
-    assert_eq!(d, f, "`def` is sugar for a bodied `fn`");
-    assert!(parse("def double(x: Int): Int").is_err());
-    let r = rt("rec def f(n: Nat): Nat = f(n)");
-    assert!(matches!(&r.items[0], Item::Fn { rec: true, .. }));
 }
 
 #[test]
@@ -86,7 +76,7 @@ fn an_instance_needs_a_leaf_name_and_a_head() {
 
 #[test]
 fn new_keywords_are_hard_and_backtick_quoting_round_trips() {
-    for kw in ["theorem", "import", "instance", "relation", "def", "as", "overlap", "where"] {
+    for kw in ["theorem", "import", "instance", "relation", "as", "overlap", "where"] {
         assert!(parse(&format!("const {kw}: Int")).is_err(), "bare `{kw}` is reserved");
         let m = rt(&format!("const `{kw}`: Int\naxiom: `{kw}` = 0"));
         assert!(print_module(&m).contains(&format!("`{kw}`")));

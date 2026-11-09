@@ -44,7 +44,6 @@ pub enum Tok {
     Decreases,
     // theorem-package / type-relation items (hard keywords; an identifier that
     // spells one is written in backticks, which the printer does automatically)
-    Def,
     Theorem,
     Import,
     As,
@@ -112,7 +111,6 @@ fn keyword(s: &str) -> Option<Tok> {
         "else" => Tok::Else,
         "match" => Tok::Match,
         "decreases" => Tok::Decreases,
-        "def" => Tok::Def,
         "theorem" => Tok::Theorem,
         "import" => Tok::Import,
         "as" => Tok::As,

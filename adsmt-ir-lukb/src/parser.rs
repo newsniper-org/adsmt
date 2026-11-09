@@ -147,7 +147,6 @@ peg::parser! {
         rule k_else()      = quiet!{ [(Tok::Else, _)] }      / expected!("`else`")
         rule k_match()     = quiet!{ [(Tok::Match, _)] }     / expected!("`match`")
         rule k_decreases() = quiet!{ [(Tok::Decreases, _)] } / expected!("`decreases`")
-        rule k_def()       = quiet!{ [(Tok::Def, _)] }       / expected!("`def`")
         rule k_theorem()   = quiet!{ [(Tok::Theorem, _)] }   / expected!("`theorem`")
         rule k_import()    = quiet!{ [(Tok::Import, _)] }    / expected!("`import`")
         rule k_as()        = quiet!{ [(Tok::As, _)] }        / expected!("`as`")
@@ -184,7 +183,6 @@ peg::parser! {
         rule item() -> Item
             = k_sort() n:ident() { Item::Sort(n) }
             / k_const() n:ident() t_colon() t:type_() { Item::Const(n, t) }
-            / def_item()
             / fn_decl()
             / data_item()
             / k_axiom() n:ident()? t_colon() b:block_body() { Item::Axiom(n, b) }
@@ -199,17 +197,9 @@ peg::parser! {
         rule overlap_prefix() -> bool = k_overlap() { true } / { false }
 
         // `[rec] fn f(…): U [decreases […]] [= body] { and fn g(…) … }`.
-        // `rec` is a PREFIX on `fn` (or `def`), not an item of its own.
+        // `rec` is a PREFIX on `fn`, not an item of its own.
         rule fn_decl() -> Item
             = r:rec_prefix() k_fn() s:fn_sig() m:mutual_fn()* { fn_item(r, s, m) }
-
-        // `[rec] def f(…): U = body` — `fn` with a MANDATORY body (a definition
-        // is never a bare signature). Prints back as `fn`.
-        rule def_item() -> Item
-            = r:rec_prefix() k_def() s:fn_sig() {?
-                if s.4.is_none() { Err("`= body` (a `def` always has a body)") }
-                else { Ok(fn_item(r, s, Vec::new())) }
-            }
 
         rule fn_sig() -> FnSig
             = name:ident() t_lparen() ps:(param_group() ** t_comma()) t_rparen() t_colon() ret:type_()

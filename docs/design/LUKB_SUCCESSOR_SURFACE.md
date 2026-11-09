@@ -1058,7 +1058,8 @@ previous recursive-descent parser is kept compiled for tests only
 files, and identical accept/reject on sampled token prefixes of them.
 
 New hard keywords (owner decision 2026-11-09; zero bare uses of any of them in
-the 217-file corpus): `def theorem import as relation instance overlap where`.
+the 217-file corpus): `theorem import as relation instance overlap where` (`def` was
+considered and dropped: it would only be a second spelling of a bodied `fn`).
 An identifier spelled like one is written in backticks; the printer does this.
 
 ```
@@ -1067,7 +1068,6 @@ item ::= …existing…
        | "import" path ["as" NAME | "{" NAME ("," NAME)* "}"]
        | "relation" NAME "(" NAME,* ")" ("|" NAME,+ "->" NAME,+)* "{" member* "}"
        | ["overlap"] "instance" NAME ":" REL "(" type,+ ")" ["where" term] "{" member* "}"
-       | ["rec"] "def" NAME "(" params ")" ":" type "=" term   # `fn` with a mandatory body
 member ::= "fn" NAME "(" params ")" ":" type ["=" term]       # signature / default / definition
          | instance                                           # nested
 path   ::= NAME ("." NAME)*
