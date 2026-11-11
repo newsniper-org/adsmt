@@ -1098,3 +1098,39 @@ Also fixed here (pre-existing): the printer wrote `(a = b) = c` as `a = b = c`
 (read back as the conjunction `a = b and b = c`) and `(a ==> b) ==> c` as
 `a ==> b ==> c` (read back right-nested). Both now get parentheses; the corpus
 print/parse round trip, which failed for 209 of 217 files, now holds for all.
+
+## 13. Upward numeric injections in arithmetic and application (LANDED 2026-11-12)
+
+Before this, the elaborator inserted an injection only where two operands of
+different numeric sorts met. Two operands of the same narrow sort were left
+alone, and an argument was never injected, so the §7.2 statement did not
+elaborate as written:
+
+```
+forall x y z: Nat. x + y = z          `Add` not available on sort `Nat`
+forall x: Nat. exists y: Nat. y > x   comparison on non-numeric sort `Nat`
+forall x n: Nat. pow(x, n) > 0        expected `Int`, found `Nat`
+```
+
+The rules now:
+
+1. **Arithmetic and order comparisons** (`+ - * /`, `< <= > >=`) lift both
+   operands straight from their own sort to `max(sort_a, sort_b, Int)`. The
+   result of arithmetic on `Nat`/`WNat` therefore has sort `Int`, never `Nat`:
+   `Nat` has no operations of its own, and giving `x + y` the sort `Nat`
+   would assert closure without a proof. `/` stays `Real`-only.
+2. **`=` and `!=`** keep the least upper sort (two `Nat`s compare at `Nat`).
+3. **Unary `-`** on `Nat`/`WNat` injects to `Int` first.
+4. **Applications** (the builtin heads `pow`/`odd`/`prime`/`abs`/`div`/`mod`/
+   `to_real`, declared functions, and applied terms): an argument whose
+   numeric sort is strictly narrower than the parameter's numeric sort is
+   wrapped in the injection for that pair.
+
+Nothing is injected downward (`Int` where `Nat` is expected, `Real` where
+`Int` is expected) — those stay kernel type errors. The implicit spelling and
+the hand-written `nat2int(…)` spelling elaborate to the same hash-consed
+kernel term (`adsmt-ir-lukb/tests/nat_lift.rs`).
+
+Not changed: `Real` injections from `Nat`/`WNat` still use `nat2real`/
+`wnat2real` (lowering treats them as uninterpreted; whether to build them as
+`int2real(nat2int x)` is an open owner decision).

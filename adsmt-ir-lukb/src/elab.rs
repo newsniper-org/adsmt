@@ -1179,6 +1179,12 @@ impl<'p> Elab<'p> {
             S::Neg(a) => {
                 let ka = self.elab_term(ctx, a)?;
                 let s = infer(&self.env, &kernel_ctx(ctx), &ka)?;
+                // `Nat`/`WNat` have no negation (the result is not in the
+                // sort): inject to `Int` first, so `-n` is `-(nat2int n)`.
+                let (ka, s) = match numeric_rank(&self.env, &s) {
+                    Some(r) if r < 2 => (inject(ka, r, 2), K::cnst(theory::INT)),
+                    _ => (ka, s),
+                };
                 let op = if is_int(&self.env, &s) {
                     theory::INT_NEG
                 } else if is_real(&self.env, &s) {
@@ -1236,6 +1242,7 @@ impl<'p> Elab<'p> {
                 let kf = self.elab_term(ctx, f)?;
                 let kargs: Vec<K> =
                     args.iter().map(|a| self.elab_term(ctx, a)).collect::<Result<_, _>>()?;
+                let kargs = self.inject_args(ctx, &kf, kargs)?;
                 let mut cur = kf;
                 for arg in kargs {
                     let w = whnf(&self.env, &cur);
@@ -1682,10 +1689,13 @@ impl<'p> Elab<'p> {
                 }
                 // a declared function / bound functional — resolve as a Var head.
                 let f = self.elab_term(ctx, &S::Var(name.to_string()))?;
+                let kargs = self.inject_args(ctx, &f, kargs)?;
                 return Ok(K::apps(f, kargs));
             }
         };
-        Ok(K::apps(K::cnst(head), kargs))
+        let kh = K::cnst(head);
+        let kargs = self.inject_args(ctx, &kh, kargs)?;
+        Ok(K::apps(kh, kargs))
     }
 
     /// The `is-{ctor}` recognizer (F3, docs/design/EQ_ORD_UPCAST_RELATIONS.md
@@ -1877,7 +1887,21 @@ impl<'p> Elab<'p> {
             }
             _ => {}
         }
-        let (ka, kb, s) = self.unify_sorts(ka, kb, sa, sb)?;
+        // Arithmetic and order comparisons lift BOTH operands straight to
+        // `max(rank, Int)`: `Nat`/`WNat` carry no `+ - * /` of their own (the
+        // sum of two `Nat`s is an `Int`; calling it a `Nat` would smuggle in a
+        // closure axiom). `=`/`!=` keep the least upper sort.
+        let (ka, kb, s) = match op {
+            BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div => self.lift_arith(ka, kb, sa, sb)?,
+            _ => self.unify_sorts(ka, kb, sa, sb)?,
+        };
         match op {
             BinOp::Eq => Ok(K::apps(K::cnst("="), [s, ka, kb])),
             BinOp::Ne => {
@@ -1905,6 +1929,56 @@ impl<'p> Elab<'p> {
         r: &S,
     ) -> Result<(K, K), FaceError> {
         Ok((self.elab_term(ctx, l)?, self.elab_term(ctx, r)?))
+    }
+
+    /// Operand reconciliation for arithmetic and order comparisons: both
+    /// numeric operands are injected directly from their own rank to
+    /// `max(rank_a, rank_b, Int)`, and the common sort is that target
+    /// (`Int` or `Real`, never `Nat`/`WNat`). Non-numeric operands fall back to
+    /// [`Self::unify_sorts`] (which rejects them unless def-eq).
+    fn lift_arith(&self, ka: K, kb: K, sa: K, sb: K) -> Result<(K, K, K), FaceError> {
+        match (numeric_rank(&self.env, &sa), numeric_rank(&self.env, &sb)) {
+            (Some(ra), Some(rb)) => {
+                let to = ra.max(rb).max(2);
+                let lift = |t: K, r: u8| if r < to { inject(t, r, to) } else { t };
+                let sort = K::cnst(if to == 2 { theory::INT } else { theory::REAL });
+                Ok((lift(ka, ra), lift(kb, rb), sort))
+            }
+            _ => self.unify_sorts(ka, kb, sa, sb),
+        }
+    }
+
+    /// Wrap each argument whose own numeric sort is STRICTLY narrower than the
+    /// numeric sort the head's parameter expects in the matching injection
+    /// (`Nat → Int` becomes `nat2int a`). Nothing else is touched: no
+    /// downward injection, no `Real → Int`, no non-numeric coercion — a
+    /// mismatch there is left for the kernel to reject.
+    fn inject_args(
+        &self,
+        ctx: &[(String, K)],
+        head: &K,
+        kargs: Vec<K>,
+    ) -> Result<Vec<K>, FaceError> {
+        let kctx = kernel_ctx(ctx);
+        let mut ty = infer(&self.env, &kctx, head)?;
+        let mut out = Vec::with_capacity(kargs.len());
+        let mut it = kargs.into_iter();
+        while let Some(a) = it.next() {
+            let w = whnf(&self.env, &ty);
+            let adsmt_ir::TermKind::Pi(dom, body) = w.kind() else {
+                out.push(a);
+                out.extend(it);
+                break;
+            };
+            let sa = infer(&self.env, &kctx, &a)?;
+            let a = match (numeric_rank(&self.env, dom), numeric_rank(&self.env, &sa)) {
+                (Some(rd), Some(ra)) if ra < rd => inject(a, ra, rd),
+                _ => a,
+            };
+            ty = subst_top(body, &a);
+            out.push(a);
+        }
+        Ok(out)
     }
 
     /// Reconcile two operand sorts via the numeric injection lattice
