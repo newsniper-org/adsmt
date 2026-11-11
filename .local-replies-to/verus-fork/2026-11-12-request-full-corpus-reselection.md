@@ -59,15 +59,26 @@ references:
 - `def`는 `fn`과 구분할 이유가 없어 **넣지 않기로** 했습니다.
 - 프린터의 괄호 결함(`(a = b) = c`, `(a ==> b) ==> c`) 수정.
 
+**같은 날 추가로 된 것 (로컬 커밋 `f78e2ebb`/`f311df75`/`6b5166e9`, 푸시 전)**
+
+- `Nat`/`WNat` 상향 주입: 산술과 순서 비교는 두 피연산자를 `Int` 이상으로
+  올리고(`Nat + Nat`의 소트는 `Int`), 함수 인자는 더 좁은 수 소트일 때
+  주입을 넣습니다. `forall x y z: Nat. x + y = z`, `pow(x, n)`(인자 `Nat`)처럼
+  전에는 elaboration 오류였던 입력이 이제 통과합니다. 하향 주입은 없습니다.
+  **217개 코퍼스에서 `adsmtc` 출력은 수정 전후 행 단위로 동일합니다.**
+  귀사 방출기가 손으로 넣던 `nat2int(…)`는 그대로 써도 같은 항이 됩니다.
+- `lu-query`의 인스턴스 평탄화를 삭제했습니다(`.kb` 줄에서 `relation`/
+  `instance`는 이제 명시적 오류).
+- 인증서 재검사가 `Instance` 단계를 거부합니다(전에는 "신뢰됨"으로 셌음).
+  이 단계를 내는 생산자는 없으므로 기존 인증서에는 영향이 없습니다.
+
 **안 되는 것 (코퍼스에 넣을 수 없는 것)**
 
 - 새 항목 `theorem`/`import`/`relation`/`instance`의 elaboration은 **전부
   `Unsupported`로 거부**합니다. 한정 이름 `a.b.c`도 import 해소가 없어 같은
   이유로 거부합니다. 즉 이 항목들을 쓴 입력은 파싱은 되지만 풀리지 않습니다.
-- `Nat`→`Int` 주입 결함 수정과 lu-query 평탄화 삭제는 **아직 안 했습니다.**
-  레거시 `adsmt-parser-lu-kb`의 Instance/Relation/Import AST 퇴역도 남아 있습니다.
-- 인증서 쪽은 DRAT 원자 지도 결속만 끝났고(HOLE-A), `Instance` 단계를
-  거부하는 보강은 남아 있습니다.
+- 레거시 `adsmt-parser-lu-kb`의 Instance/Relation/Import AST 퇴역은 남아 있습니다.
+- 인증서 쪽의 `InstanceDict`(검사 가능한 인스턴스 단계)는 아직 없습니다.
 - 패키지·import(`adsmt-admit`), 중첩 인스턴스의 범위·딕셔너리 인코딩, 포장된
   lawful 인스턴스·외부 솔버 인증서는 설계만 있고 구현이 없습니다.
 - 오너 결정이 필요한 설계 항목이 남아 있습니다(Opaque-LIA 정리 거부, `Nat`
