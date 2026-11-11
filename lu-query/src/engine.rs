@@ -46,10 +46,6 @@ pub struct Engine {
     type_aliases: HashMap<String, TypeAlias>,
     /// User-defined record types.
     data_types: HashMap<String, DataDef>,
-    /// Type relations.
-    relations: HashMap<String, RelationDecl>,
-    /// Flattened instance table; nested instances accumulate where-clauses.
-    instances: Vec<FlatInstance>,
     /// Modules already loaded by import (path -> resolved file path).
     imported: std::collections::HashSet<String>,
     /// Search path for `import` statements (directories holding .kb files).
@@ -76,36 +72,6 @@ struct StoredRule {
     body: Vec<BodyExpr>,
 }
 
-/// A relation instance flattened with all enclosing where-clauses.
-#[derive(Debug, Clone)]
-struct FlatInstance {
-    /// Name of the relation this instance implements. Surfaced via the
-    /// `instance_names()` accessor for tooling that wants to enumerate
-    /// available implementations.
-    relation: String,
-    /// Type arguments at this instance head (e.g. `(Dataset, Model, GPU)`).
-    type_args: Vec<TypeExpr>,
-    /// Conjunction of inherited `where` clauses (root → leaf).
-    where_clauses: Vec<Expr>,
-    /// Method implementations available at this instance level.
-    methods: HashMap<String, FnDecl>,
-}
-
-impl FlatInstance {
-    #[allow(dead_code)]
-    fn signature(&self) -> String {
-        format!(
-            "{}({})",
-            self.relation,
-            self.type_args
-                .iter()
-                .map(|t| format!("{t:?}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    }
-}
-
 impl Engine {
     pub fn new() -> Self {
         Self {
@@ -116,8 +82,6 @@ impl Engine {
             functions: HashMap::new(),
             type_aliases: HashMap::new(),
             data_types: HashMap::new(),
-            relations: HashMap::new(),
-            instances: Vec::new(),
             imported: std::collections::HashSet::new(),
             import_paths: vec![std::path::PathBuf::from(".")],
             cancel: Arc::new(AtomicBool::new(false)),
@@ -153,19 +117,22 @@ impl Engine {
         &self.exports
     }
 
-    /// Signatures of all loaded relation instances (for debugging / tooling).
-    pub fn instance_signatures(&self) -> Vec<String> {
-        self.instances.iter().map(FlatInstance::signature).collect()
-    }
-
     /// Load a parsed module into the engine.
-    pub fn load_module(&mut self, module: &Module) {
+    ///
+    /// `relation` and `instance` items are refused with an error: the `.kb`
+    /// line has no semantics for them. They used to be flattened into a
+    /// global table (inner instances active without their outer instance,
+    /// the last duplicate silently winning, a `HashMap`-ordered fallback to
+    /// relation default methods); that behaviour was wrong and is gone.
+    /// Type relations live on the lu-kb successor surface (`adsmt-ir-lukb`).
+    pub fn load_module(&mut self, module: &Module) -> Result<(), crate::QueryError> {
         for item in &module.items {
-            self.load_item(item, &[]);
+            self.load_item(item)?;
         }
+        Ok(())
     }
 
-    fn load_item(&mut self, item: &Item, instance_stack: &[FlatInstance]) {
+    fn load_item(&mut self, item: &Item) -> Result<(), crate::QueryError> {
         match item {
             Item::Fact(fb) => {
                 for entry in &fb.entries {
@@ -221,66 +188,31 @@ impl Engine {
                 // lu-query's existing pipeline ignores them.
             }
             Item::Relation(r) => {
-                // Hoist function members as default implementations on the
-                // relation; nested-instance members are loaded as instances.
-                self.relations.insert(r.name.clone(), r.clone());
-                for member in &r.members {
-                    if let RelationMember::NestedInstance(inst) = member {
-                        self.load_instance(inst, instance_stack);
-                    }
-                }
+                return Err(crate::QueryError::Engine(format!(
+                    "relation `{}` is not supported on the .kb line (use the lu-kb successor surface)",
+                    r.name
+                )));
             }
             Item::Instance(inst) => {
-                self.load_instance(inst, instance_stack);
+                return Err(crate::QueryError::Engine(format!(
+                    "instance of `{}` is not supported on the .kb line (use the lu-kb successor surface)",
+                    inst.relation_name
+                )));
             }
             Item::Import(imp) => {
-                self.resolve_and_load_import(imp);
+                self.resolve_and_load_import(imp)?;
             }
             Item::Export(exp) => {
                 self.exports.insert(exp.path.join("."));
             }
         }
+        Ok(())
     }
 
-    fn load_instance(&mut self, inst: &InstanceDecl, parent_stack: &[FlatInstance]) {
-        let mut where_clauses: Vec<Expr> = parent_stack
-            .iter()
-            .flat_map(|p| p.where_clauses.clone())
-            .collect();
-        if let Some(ref w) = inst.where_clause {
-            where_clauses.push(w.clone());
-        }
-
-        let mut methods = HashMap::new();
-        let mut nested = Vec::new();
-        for m in &inst.members {
-            match m {
-                InstanceMember::Fn(f) => {
-                    methods.insert(f.name.clone(), f.clone());
-                }
-                InstanceMember::NestedInstance(child) => nested.push(child.clone()),
-            }
-        }
-
-        let flat = FlatInstance {
-            relation: inst.relation_name.clone(),
-            type_args: inst.type_args.clone(),
-            where_clauses,
-            methods,
-        };
-        self.instances.push(flat.clone());
-
-        let mut new_stack = parent_stack.to_vec();
-        new_stack.push(flat);
-        for child in nested {
-            self.load_instance(&child, &new_stack);
-        }
-    }
-
-    fn resolve_and_load_import(&mut self, imp: &Import) {
+    fn resolve_and_load_import(&mut self, imp: &Import) -> Result<(), crate::QueryError> {
         let key = imp.path.join(".");
         if self.imported.contains(&key) {
-            return;
+            return Ok(());
         }
         self.imported.insert(key);
         // Try every search path with the dotted path mapped to / and an .kb suffix.
@@ -294,7 +226,7 @@ impl Engine {
             if let Ok(src) = std::fs::read_to_string(&full) && let Ok(submodule) = lu_common::kb::parse(&src) {
                 // Recursively load the imported module. `names` and
                 // `alias` are honored by name filtering after load.
-                self.load_module(&submodule);
+                self.load_module(&submodule)?;
                 if let Some(ref names) = imp.names {
                     // Drop facts/rules that aren't in `names`. (Selective
                     // import is surface-level; the parser already
@@ -304,7 +236,7 @@ impl Engine {
                     self.facts.retain(|f| allow.contains(f.name.as_str()) || self.exports.contains(&f.name));
                     self.rules.retain(|r| allow.contains(r.head_name.as_str()) || self.exports.contains(&r.head_name));
                 }
-                return;
+                return Ok(());
             }
         }
         // Imports that fail to resolve are non-fatal; the engine simply
@@ -313,6 +245,7 @@ impl Engine {
             .lock()
             .unwrap()
             .push(format!("import unresolved: {}", imp.path.join(".")));
+        Ok(())
     }
 
     /// Add a fact directly.
@@ -323,47 +256,13 @@ impl Engine {
         });
     }
 
-    /// Look up a relation method, choosing the most-specific instance whose
-    /// `where` clauses all evaluate true under the given bindings.
-    fn dispatch_method(&self, method: &str, bindings: &Bindings) -> Option<&FnDecl> {
-        let mut best: Option<(&FnDecl, usize)> = None;
-        for inst in &self.instances {
-            if let Some(fnd) = inst.methods.get(method) && inst
-                .where_clauses
-                .iter()
-                .all(|w| eval_condition(w, bindings))
-            {
-                let specificity = inst.where_clauses.len();
-                if best.map(|(_, s)| specificity >= s).unwrap_or(true) {
-                    best = Some((fnd, specificity));
-                }
-            }
-        }
-        // Fall back to default relation methods if none of the instances
-        // matched.
-        if best.is_none() {
-            for rel in self.relations.values() {
-                for m in &rel.members {
-                    if let RelationMember::Fn(f) = m && f.name == method {
-                        return Some(f);
-                    }
-                }
-            }
-        }
-        best.map(|(f, _)| f)
-    }
-
     /// Evaluate a function call using stored functions and relation dispatch.
     fn call_function(&self, name: &str, args: &[Value], bindings: &Bindings) -> Value {
         // Built-in helpers first.
         if let Some(v) = self.builtin_call(name, args) {
             return v;
         }
-        // User functions take precedence over relation methods.
-        let fnd = self
-            .functions
-            .get(name)
-            .or_else(|| self.dispatch_method(name, bindings));
+        let fnd = self.functions.get(name);
         let Some(fnd) = fnd else {
             return Value::Atom(format!("{name}({})", args.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")));
         };
@@ -585,7 +484,9 @@ impl Engine {
                 if !self.imported.contains(&key) {
                     let mut tmp = Engine::new();
                     tmp.import_paths = self.import_paths.clone();
-                    tmp.resolve_and_load_import(imp);
+                    if tmp.resolve_and_load_import(imp).is_err() {
+                        return Vec::new();
+                    }
                     let inner = tmp.eval_body(rest, bindings.clone());
                     if !inner.is_empty() {
                         return inner;
@@ -712,11 +613,6 @@ fn unify_args(query_args: &[QueryArg], fact_args: &[Value]) -> Option<Bindings> 
     Some(bindings)
 }
 
-fn eval_condition(expr: &Expr, bindings: &Bindings) -> bool {
-    let probe = Engine::new();
-    probe.eval_condition_dyn(expr, bindings)
-}
-
 fn eval_binop(op: &BinOp, l: &Value, r: &Value) -> Value {
     match (op, l, r) {
         (BinOp::Add, Value::Int(a), Value::Int(b)) => Value::Int(a + b),
@@ -778,7 +674,7 @@ mod tests {
         let source = "fact depends:\n  main_o <- main_c\n  main_o <- header_h\n  utils_o <- utils_c\n";
         let module = kb::parse(source).unwrap();
         let mut engine = Engine::new();
-        engine.load_module(&module);
+        engine.load_module(&module).unwrap();
 
         // Query all deps of main_o
         let results = engine.query(
@@ -802,7 +698,7 @@ mod tests {
         let source = "fact depends:\n  a <- b\n  c <- d\n";
         let module = kb::parse(source).unwrap();
         let mut engine = Engine::new();
-        engine.load_module(&module);
+        engine.load_module(&module).unwrap();
 
         let results = engine.query(
             "depends",
@@ -826,7 +722,7 @@ rule stale(Target):
   newer(Dep, Target)
 ";
         let module = kb::parse(rule_source).unwrap();
-        engine.load_module(&module);
+        engine.load_module(&module).unwrap();
 
         let results = engine.query("stale", &[QueryArg::Var("Target".into())]);
         assert!(!results.is_empty());
@@ -862,7 +758,7 @@ rule missing(X):
         // Instead, test that negation works when the sub-query has bound args.
         let module = kb::parse(source).unwrap();
         let mut engine = Engine::new();
-        engine.load_module(&module);
+        engine.load_module(&module).unwrap();
 
         // exists(a, yes) succeeds, so missing(a) should fail
         // We test with a bound value
@@ -895,7 +791,7 @@ rule high_scorer(Name):
   score(Name, Score)
 ";
         let module = kb::parse(rule_source).unwrap();
-        engine.load_module(&module);
+        engine.load_module(&module).unwrap();
 
         let results = engine.query("high_scorer", &[QueryArg::Var("Name".into())]);
         assert_eq!(results.len(), 2);
@@ -913,7 +809,7 @@ abduce missing_source(File):
 ";
         let module = kb::parse(source).unwrap();
         let mut engine = Engine::new();
-        engine.load_module(&module);
+        engine.load_module(&module).unwrap();
         let results = engine.query("missing_source", &[QueryArg::Var("File".into())]);
         assert!(!results.is_empty());
         let explanations = engine.take_explanations();
@@ -928,7 +824,7 @@ constraint distinct(x: Item, y: Item):
 ";
         let module = kb::parse(source).unwrap();
         let mut engine = Engine::new();
-        engine.load_module(&module);
+        engine.load_module(&module).unwrap();
         let pass = engine.query(
             "distinct",
             &[
@@ -948,25 +844,15 @@ constraint distinct(x: Item, y: Item):
     }
 
     #[test]
-    fn test_relation_instance_loaded() {
-        let source = "\
-relation Processable(Input, Output, Engine):
-  fn process(input, engine):
-    input
-
-instance Processable(Dataset, Model, GPU):
-  fn process(data, engine):
-    data
-";
-        let module = kb::parse(source).unwrap();
-        let mut engine = Engine::new();
-        engine.load_module(&module);
-        // Both the relation's default and the instance method should be
-        // visible. Calling the function should not panic.
-        let bindings = Bindings::new();
-        let _ = engine.call_function("process", &[Value::Atom("ds".into()), Value::Atom("gpu".into())], &bindings);
-        // And the instance is registered.
-        assert!(!engine.instance_signatures().is_empty());
+    fn instances_and_relations_are_refused() {
+        let rel = "relation R(A):\n  fn m(x):\n    x\n";
+        let inst = "instance R(Int):\n  fn m(x):\n    x\n";
+        for src in [rel, inst] {
+            let module = kb::parse(src).unwrap();
+            let mut engine = Engine::new();
+            let err = engine.load_module(&module).unwrap_err().to_string();
+            assert!(err.contains("not supported on the .kb line"), "{err}");
+        }
     }
 
     #[test]
@@ -977,7 +863,7 @@ fn double(x):
 ";
         let module = kb::parse(source).unwrap();
         let mut engine = Engine::new();
-        engine.load_module(&module);
+        engine.load_module(&module).unwrap();
         let bindings = Bindings::new();
         let v = engine.call_function("double", &[Value::Int(42)], &bindings);
         assert_eq!(v, Value::Int(42));

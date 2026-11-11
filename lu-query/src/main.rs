@@ -94,7 +94,12 @@ fn main() -> std::process::ExitCode {
             }
         };
         match lu_query::load_kb(&source) {
-            Ok(module) => eng.load_module(&module),
+            Ok(module) => {
+                if let Err(e) = eng.load_module(&module) {
+                    eprintln!("lu-query: {}: {e}", kb_path.display());
+                    return ExitCode::Error.into();
+                }
+            }
             Err(e) => {
                 eprintln!("lu-query: {}: {e}", kb_path.display());
                 return ExitCode::Error.into();
