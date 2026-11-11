@@ -56,8 +56,6 @@ pub enum TrustSource {
     /// whose witness this checker cannot replay (`Opaque`, `Cas` — the
     /// latter re-checkable but only by `adsmt-cas`).
     Theory(String),
-    /// A type-class instance witness.
-    Instance(String),
     /// A user-supplied / abducted assumption — constraint (3)(C).
     Assumed,
 }
@@ -92,19 +90,21 @@ impl RecheckReport {
     }
 
     /// Trust sources counted by kind, for the acceptance criterion's
-    /// oracle tally.
+    /// oracle tally: `(theory, instance, assumed)`.
+    ///
+    /// The instance count is always 0: [`Certificate::recheck`] refuses
+    /// instance steps ([`RecheckError::UncheckedInstance`]). The slot stays
+    /// so the tally's printed shape does not change.
     pub fn trust_counts(&self) -> (usize, usize, usize) {
         let mut theory = 0;
-        let mut instance = 0;
         let mut assumed = 0;
         for (_, t) in &self.trusted {
             match t {
                 TrustSource::TheoryVerified(_) | TrustSource::Theory(_) => theory += 1,
-                TrustSource::Instance(_) => instance += 1,
                 TrustSource::Assumed => assumed += 1,
             }
         }
-        (theory, instance, assumed)
+        (theory, 0, assumed)
     }
 }
 
@@ -127,6 +127,8 @@ pub enum RecheckError {
     MisnumberedStep(u32, usize),
     #[error("step s{step}: the {kind} witness does not check out: {why}")]
     WitnessRejected { step: u32, kind: &'static str, why: String },
+    #[error("step s{step}: an instance step for `{relation}` cannot be checked (its sub-proofs and conclusion are not bound to anything), so the certificate is refused")]
+    UncheckedInstance { step: u32, relation: String },
 }
 
 impl Certificate {
@@ -199,8 +201,17 @@ impl Certificate {
                         },
                     ));
                 }
+                // An instance step records a relation, a witness name and
+                // sub-proof ids, and nothing ties its conclusion to any of
+                // them: counting it as "trusted" let a step with an arbitrary
+                // conclusion and nonexistent sub-proofs pass. Nothing produces
+                // these steps today; until a checkable form exists they are
+                // refused outright.
                 StepBody::Instance { relation, .. } => {
-                    trusted.push((step.id, TrustSource::Instance(relation.clone())));
+                    return Err(RecheckError::UncheckedInstance {
+                        step: id,
+                        relation: relation.clone(),
+                    });
                 }
                 StepBody::Assumed { .. } => {
                     trusted.push((step.id, TrustSource::Assumed));
@@ -1142,6 +1153,23 @@ mod tests {
         // The recorder's kernel already refuses it; the point here is
         // that a certificate carrying such a step is refused too.
         assert!(a.is_err(), "kernel must refuse ABS with the var free in hyps");
+    }
+
+    #[test]
+    fn an_instance_step_is_refused() {
+        // The forged shape: any conclusion, no hypotheses, sub-proofs that do
+        // not exist. It used to re-check as one "trusted" step.
+        let mut b = CertBuilder::default();
+        let w = crate::witness::InstanceWitness {
+            instance_id: "Eq_Int".into(),
+            sub_proofs: vec![StepId(99), StepId(0)],
+        };
+        let s = r::instance(&mut b, "Eq", vec![int_()], w, vec![], p());
+        let cert = b.snapshot(s);
+        assert_eq!(
+            cert.recheck(),
+            Err(RecheckError::UncheckedInstance { step: 0, relation: "Eq".into() })
+        );
     }
 
     #[test]
