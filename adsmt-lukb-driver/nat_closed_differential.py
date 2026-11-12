@@ -319,7 +319,10 @@ def run(cmd, text, timeout, env=None):
 def reference(smt, secs):
     """('sat'|'unsat'|None|'SPLIT', z3 word, cvc5 word)."""
     z, _ = run([Z3, "-in", f"-T:{secs}"], smt, secs + 5)
-    c, _ = run([CVC5, "--lang=smt2", f"--tlimit={secs * 1000}"], smt, secs + 5)
+    # No `--tlimit`: this cvc5 build ends a timed-out run with SIGABRT, which
+    # systemd-coredump records as a crash (and stores a core).  The outer
+    # timeout kills it instead, which leaves no record.
+    c, _ = run([CVC5, "--lang=smt2"], smt, secs)
     decided = {x for x in (z, c) if x in ("sat", "unsat")}
     if len(decided) == 2:
         return "SPLIT", z, c
