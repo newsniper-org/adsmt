@@ -4,7 +4,7 @@
 //! Verus-pre-verified `relativize` (∀→⟹, ∃→∧ guard; injection→identity;
 //! free-constant positivity). See docs/design/NAT_WNAT_REFINEMENT_COLLAPSE.md.
 
-use adsmt_core::{Kind, Type as CType};
+use adsmt_core::{Kind, Term as CTerm, Type as CType};
 use adsmt_engine::{SatResult, Solver};
 use adsmt_ir::{Env, Term, postulate, theory};
 use adsmt_ir_lower::lower;
@@ -29,6 +29,7 @@ fn arith_env() -> Env {
 /// *emitted* (shape) but actually *decide* in the solver).
 fn verdict(env: &Env, goals: &[Term]) -> SatResult {
     let lowered = lower(env, goals).expect("lowers");
+    let sat_unreliable = lowered.bound_skipped_any();
     let mut s = Solver::new();
     for d in lowered.datatypes {
         assert!(s.declare_datatype(d), "engine accepts the datatype declaration");
@@ -39,7 +40,14 @@ fn verdict(env: &Env, goals: &[Term]) -> SatResult {
     for g in lowered.goals.into_iter().chain(lowered.extra_hyps) {
         s.assert(g);
     }
-    s.check_sat()
+    match s.check_sat() {
+        // A skipped lower bound: the query is weaker than the kernel's, so its
+        // `sat` is not a model (see `Lowered::bound_skipped`).
+        SatResult::Sat { .. } if sat_unreliable => {
+            SatResult::Unknown { reason: "a lower bound under a binder was skipped".into() }
+        }
+        r => r,
+    }
 }
 
 /// `c < lo` for a `Nat`/`WNat` constant `c` (built via the injection `c` lowers
@@ -216,4 +224,283 @@ fn nat_positivity_does_not_over_constrain() {
     postulate(&mut env, "c", nat()).unwrap();
     let g = lt_lit(&mut env, theory::NAT2INT, "c", "2");
     assert!(matches!(verdict(&env, &[g]), SatResult::Sat { .. }), "Nat ⟹ c≥1 ∧ c<2 sat (c=1)");
+}
+
+// ── the closed carrier operators and the Real injections ────────────────
+// `Nat` and `WNat` are closed under `+` and `*`, so each has its own
+// `Nat.add`/`Nat.mul`/`WNat.add`/`WNat.mul`. After the collapse their operands
+// are `Int`-sorted, and the operator must mean exactly what `Int.add`/`Int.mul`
+// means on the injected operands — the SAME core term, not an equivalent one.
+
+/// `lhs ≥ lit` at `Int`.
+fn ge_lit(env: &mut Env, lhs: Term, lit: &str) -> Term {
+    let l = theory::int_literal(env, lit).expect("int literal");
+    Term::apps(Term::cnst(theory::INT_GE), [lhs, l])
+}
+
+/// A free lowered `Int` variable (what a `Nat`/`WNat`/`Int` constant becomes).
+fn cvar(name: &str) -> CTerm {
+    CTerm::var(name, int_ty())
+}
+
+/// `(op a b)` over `Int` operands with result sort `res`.
+fn cbin(op: &str, a: CTerm, b: CTerm, res: CType) -> CTerm {
+    let ty = CType::fun(int_ty(), CType::fun(int_ty(), res).unwrap()).unwrap();
+    CTerm::app(CTerm::app(CTerm::const_(op, ty), a).unwrap(), b).unwrap()
+}
+
+/// The carrier lower bound `(>= v lo)` in the orientation the lowering emits.
+fn bound(v: CTerm, lo: &str) -> CTerm {
+    cbin(">=", v, CTerm::const_(lo, int_ty()), CType::bool_())
+}
+
+/// The four closed operators: carrier, its injection into `Int`, the closed
+/// operator, the `Int` operator, the engine operator, the carrier lower bound.
+const CLOSED_OPS: [(&str, &str, &str, &str, &str, &str); 4] = [
+    ("Nat", theory::NAT2INT, theory::NAT_ADD, theory::INT_ADD, "+", "1"),
+    ("Nat", theory::NAT2INT, theory::NAT_MUL, theory::INT_MUL, "*", "1"),
+    ("WNat", theory::WNAT2INT, theory::WNAT_ADD, theory::INT_ADD, "+", "0"),
+    ("WNat", theory::WNAT2INT, theory::WNAT_MUL, theory::INT_MUL, "*", "0"),
+];
+
+/// `Nat.add a b` lowers to exactly the term `Int.add (nat2int a) (nat2int b)`
+/// lowers to (and likewise for the other three), for free constants.
+#[test]
+fn closed_carrier_operators_lower_to_the_int_operator_term() {
+    for (carrier, inj, closed_op, int_op, engine_op, _) in CLOSED_OPS {
+        let mut env = arith_env();
+        postulate(&mut env, "a", Term::cnst(carrier)).unwrap();
+        postulate(&mut env, "b", Term::cnst(carrier)).unwrap();
+        let (a, b) = (Term::cnst("a"), Term::cnst("b"));
+        let up = |t: Term| Term::app(Term::cnst(inj), t);
+        let closed = up(Term::apps(Term::cnst(closed_op), [a.clone(), b.clone()]));
+        let at_int = Term::apps(Term::cnst(int_op), [up(a), up(b)]);
+        let g_closed = ge_lit(&mut env, closed, "7");
+        let g_int = ge_lit(&mut env, at_int, "7");
+
+        let l_closed = lower(&env, &[g_closed]).expect("lowers");
+        let l_int = lower(&env, &[g_int]).expect("lowers");
+        assert!(
+            l_closed.goals[0] == l_int.goals[0],
+            "`{closed_op}`: {:?}\n  vs `{int_op}`: {:?}",
+            l_closed.goals[0],
+            l_int.goals[0]
+        );
+        let want = cbin(
+            ">=",
+            cbin(engine_op, cvar("a"), cvar("b"), int_ty()),
+            CTerm::const_("7", int_ty()),
+            CType::bool_(),
+        );
+        assert!(l_closed.goals[0] == want, "`{closed_op}`: {:?}", l_closed.goals[0]);
+    }
+}
+
+/// The same identity under binders: `∀(x y : S). inj (S.op x y) ≥ 7` and
+/// `∀(x y : S). Int.op (inj x) (inj y) ≥ 7` lower to one term, guards included,
+/// and neither adds a top-level hypothesis (nothing in them is closed).
+#[test]
+fn closed_carrier_operators_lower_to_the_int_operator_term_under_binders() {
+    for (carrier, inj, closed_op, int_op, _, _) in CLOSED_OPS {
+        let mut env = arith_env();
+        let s = Term::cnst(carrier);
+        let up = |t: Term| Term::app(Term::cnst(inj), t);
+        let (x, y) = (Term::bound(1), Term::bound(0));
+        let closed = up(Term::apps(Term::cnst(closed_op), [x.clone(), y.clone()]));
+        let at_int = Term::apps(Term::cnst(int_op), [up(x), up(y)]);
+        let all = |body: Term| Term::pi(s.clone(), Term::pi(s.clone(), body));
+        let g_closed = all(ge_lit(&mut env, closed, "7"));
+        let g_int = all(ge_lit(&mut env, at_int, "7"));
+
+        let l_closed = lower(&env, &[g_closed]).expect("lowers");
+        let l_int = lower(&env, &[g_int]).expect("lowers");
+        assert!(
+            l_closed.goals[0] == l_int.goals[0],
+            "`{closed_op}`: {:?}\n  vs `{int_op}`: {:?}",
+            l_closed.goals[0],
+            l_int.goals[0]
+        );
+        assert!(l_closed.extra_hyps.is_empty(), "`{closed_op}`: {:?}", l_closed.extra_hyps);
+        assert!(l_int.extra_hyps.is_empty(), "`{int_op}`: {:?}", l_int.extra_hyps);
+    }
+}
+
+/// A CLOSED sum or product is a term of the carrier, so it carries the
+/// carrier's lower bound as a hypothesis, next to its operands' own bounds —
+/// exactly `a ≥ lo`, `b ≥ lo`, `a ∘ b ≥ lo` (owner decision 2026-12-03,
+/// provisional: the sum's bound is linear in the operands', but the native
+/// engine does not derive it through nested sums).
+#[test]
+fn a_closed_sum_or_product_carries_the_carrier_lower_bound() {
+    for (carrier, _, closed_op, _, engine_op, lo) in CLOSED_OPS {
+        let mut env = arith_env();
+        let s = Term::cnst(carrier);
+        postulate(&mut env, "a", s.clone()).unwrap();
+        postulate(&mut env, "b", s.clone()).unwrap();
+        postulate(&mut env, "q", Term::arrow(s, Term::prop())).unwrap();
+        // goal: q (S.op a b)
+        let goal = Term::app(
+            Term::cnst("q"),
+            Term::apps(Term::cnst(closed_op), [Term::cnst("a"), Term::cnst("b")]),
+        );
+        let l = lower(&env, &[goal]).expect("lowers");
+        let result = cbin(engine_op, cvar("a"), cvar("b"), int_ty());
+        let want = vec![bound(cvar("a"), lo), bound(cvar("b"), lo), bound(result, lo)];
+        assert_eq!(l.extra_hyps.len(), want.len(), "`{closed_op}`: {:?}", l.extra_hyps);
+        for w in &want {
+            assert!(l.extra_hyps.contains(w), "`{closed_op}`: missing {w:?} in {:?}", l.extra_hyps);
+        }
+    }
+}
+
+/// The bound is the CARRIER's: a `WNat` product gets `≥ 0`, never `Nat`'s `≥ 1`
+/// (`0 * 0 = 0` is a `WNat`).
+#[test]
+fn a_wnat_product_is_not_given_the_nat_bound() {
+    let mut env = arith_env();
+    postulate(&mut env, "a", wnat()).unwrap();
+    postulate(&mut env, "b", wnat()).unwrap();
+    postulate(&mut env, "q", Term::arrow(wnat(), Term::prop())).unwrap();
+    let goal = Term::app(
+        Term::cnst("q"),
+        Term::apps(Term::cnst(theory::WNAT_MUL), [Term::cnst("a"), Term::cnst("b")]),
+    );
+    let l = lower(&env, &[goal]).expect("lowers");
+    let product = cbin("*", cvar("a"), cvar("b"), int_ty());
+    assert!(l.extra_hyps.contains(&bound(product.clone(), "0")), "{:?}", l.extra_hyps);
+    assert!(!l.extra_hyps.contains(&bound(product, "1")), "{:?}", l.extra_hyps);
+    for h in &l.extra_hyps {
+        assert!(!format!("{h:?}").contains("\"1\""), "no `≥ 1` anywhere: {h:?}");
+    }
+}
+
+/// One lowered term, two carrier readings. For `a b : Nat`,
+/// `WNat.mul (nat2wnat a) (nat2wnat b)` and `Nat.mul a b` both lower to
+/// `(* a b)`. Each reading's bound must be recorded, in either order: with the
+/// dedup keyed on the lowered term alone, the `WNat` reading coming first left
+/// only `(* a b) ≥ 0` and dropped `Nat`'s `≥ 1` (a lost answer, never a wrong
+/// one — both bounds are true).
+#[test]
+fn two_carrier_readings_of_one_lowered_term_each_keep_their_bound() {
+    for nat_first in [true, false] {
+        let mut env = arith_env();
+        postulate(&mut env, "a", nat()).unwrap();
+        postulate(&mut env, "b", nat()).unwrap();
+        postulate(&mut env, "q", Term::arrow(nat(), Term::prop())).unwrap();
+        postulate(&mut env, "r", Term::arrow(wnat(), Term::prop())).unwrap();
+        let (a, b) = (Term::cnst("a"), Term::cnst("b"));
+        let up = |t: Term| Term::app(Term::cnst(theory::NAT2WNAT), t);
+        // q (Nat.mul a b)
+        let as_nat = Term::app(
+            Term::cnst("q"),
+            Term::apps(Term::cnst(theory::NAT_MUL), [a.clone(), b.clone()]),
+        );
+        // r (WNat.mul (nat2wnat a) (nat2wnat b))
+        let as_wnat = Term::app(
+            Term::cnst("r"),
+            Term::apps(Term::cnst(theory::WNAT_MUL), [up(a), up(b)]),
+        );
+        let goals = if nat_first { [as_nat, as_wnat] } else { [as_wnat, as_nat] };
+        let l = lower(&env, &goals).expect("lowers");
+        let product = cbin("*", cvar("a"), cvar("b"), int_ty());
+        assert!(
+            l.extra_hyps.contains(&bound(product.clone(), "1")),
+            "nat_first={nat_first}: the Nat reading's `≥ 1` is missing: {:?}",
+            l.extra_hyps
+        );
+        assert!(
+            l.extra_hyps.contains(&bound(product, "0")),
+            "nat_first={nat_first}: the WNat reading's `≥ 0` is missing: {:?}",
+            l.extra_hyps
+        );
+    }
+}
+
+/// Under a binder NOTHING is hoisted: a top-level hypothesis mentioning the
+/// binder's variable would be about a different, free variable.
+#[test]
+fn a_sum_under_a_binder_adds_no_top_level_hypothesis() {
+    let mut env = arith_env();
+    postulate(&mut env, "q", Term::arrow(nat(), Term::prop())).unwrap();
+    // ∀(x : Nat). q (Nat.mul x x)
+    let goal = Term::pi(
+        nat(),
+        Term::app(
+            Term::cnst("q"),
+            Term::apps(Term::cnst(theory::NAT_MUL), [Term::bound(0), Term::bound(0)]),
+        ),
+    );
+    let l = lower(&env, &[goal]).expect("lowers");
+    assert!(l.extra_hyps.is_empty(), "{:?}", l.extra_hyps);
+    let (_, body) = l.goals[0].dest_forall().expect("a ∀");
+    let (guard, _) = body.dest_imp().expect("the binder's own guard");
+    let s = format!("{guard:?}");
+    assert!(s.contains("\">=\"") && s.contains("\"1\""), "`x >= 1`: {s}");
+}
+
+/// The closure bound DECIDES: for `a b : Nat`, `a * b < 1` is **unsat**
+/// (z3 agrees on `a ≥ 1 ∧ b ≥ 1 ∧ a·b < 1`). The lowering states `a·b ≥ 1`
+/// outright, so this does not depend on the engine's nonlinear reasoning.
+#[test]
+fn a_nat_product_below_one_is_unsat() {
+    let mut env = arith_env();
+    postulate(&mut env, "a", nat()).unwrap();
+    postulate(&mut env, "b", nat()).unwrap();
+    let product = Term::app(
+        Term::cnst(theory::NAT2INT),
+        Term::apps(Term::cnst(theory::NAT_MUL), [Term::cnst("a"), Term::cnst("b")]),
+    );
+    let one = theory::int_literal(&mut env, "1").unwrap();
+    let g = Term::apps(Term::cnst(theory::INT_LT), [product, one]);
+    assert!(matches!(verdict(&env, &[g]), SatResult::Unsat { .. }), "a·b ≥ 1 vs a·b < 1");
+}
+
+/// …and it does not over-constrain: for `a b : WNat`, `a + b < 1` is
+/// satisfiable (`a = b = 0`), so it must NOT come back unsat.
+#[test]
+fn a_wnat_sum_below_one_is_not_unsat() {
+    let mut env = arith_env();
+    postulate(&mut env, "a", wnat()).unwrap();
+    postulate(&mut env, "b", wnat()).unwrap();
+    let sum = Term::app(
+        Term::cnst(theory::WNAT2INT),
+        Term::apps(Term::cnst(theory::WNAT_ADD), [Term::cnst("a"), Term::cnst("b")]),
+    );
+    let one = theory::int_literal(&mut env, "1").unwrap();
+    let g = Term::apps(Term::cnst(theory::INT_LT), [sum, one]);
+    assert!(!matches!(verdict(&env, &[g]), SatResult::Unsat { .. }), "a = b = 0 is a model");
+}
+
+/// `nat2real x` / `wnat2real x` lower to exactly the term `int2real (inj x)`
+/// lowers to. They are kernel DEFINITIONS (`λx. int2real (inj x)`), so this is
+/// the lowering's `whnf` δ-unfolding them in ARGUMENT position (under
+/// `Real.ge`), not a case of its own. Left as an uninterpreted function the
+/// injection would not constrain the image at all.
+#[test]
+fn the_real_injections_lower_to_the_int_to_real_coercion() {
+    for (carrier, to_real, to_int) in [
+        ("Nat", theory::NAT2REAL, theory::NAT2INT),
+        ("WNat", theory::WNAT2REAL, theory::WNAT2INT),
+    ] {
+        let mut env = arith_env();
+        postulate(&mut env, "a", Term::cnst(carrier)).unwrap();
+        let half = theory::real_literal(&mut env, "0.5").unwrap();
+        let ge = |lhs: Term| Term::apps(Term::cnst(theory::REAL_GE), [lhs, half.clone()]);
+        let direct = ge(Term::app(Term::cnst(to_real), Term::cnst("a")));
+        let via_int = ge(Term::app(
+            Term::cnst(theory::INT2REAL),
+            Term::app(Term::cnst(to_int), Term::cnst("a")),
+        ));
+        let l_direct = lower(&env, &[direct]).expect("lowers");
+        let l_via = lower(&env, &[via_int]).expect("lowers");
+        assert!(
+            l_direct.goals[0] == l_via.goals[0],
+            "`{to_real}`: {:?}\n  vs: {:?}",
+            l_direct.goals[0],
+            l_via.goals[0]
+        );
+        let s = format!("{:?}", l_direct.goals[0]);
+        assert!(s.contains("\"to_real\"") && !s.contains(to_real), "{s}");
+        assert_eq!(l_direct.extra_hyps, l_via.extra_hyps, "the same positivity");
+    }
 }

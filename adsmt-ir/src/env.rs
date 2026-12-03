@@ -2,7 +2,7 @@
 //! modality** that is the kernel's hook for paradigm ownership.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::term::{Term, Univ};
 
@@ -206,6 +206,15 @@ pub enum AdmissionStep {
     Define { name: String, ty: Term, body: Term },
     /// A [`postulate`](crate::postulate) call (an `open`).
     Postulate { name: String, ty: Term },
+    /// A **theory-prelude** postulate: an `open` constant admitted by one of
+    /// the [`theory`](crate::theory) installers, at exactly the type the
+    /// theory's signature table gives it. Replay re-admits it through the same
+    /// checked path, which re-validates the (name, type) pair against that
+    /// table and re-marks the constant as a theory symbol
+    /// ([`Env::is_theory_symbol`]). A plain [`Postulate`](Self::Postulate) of the
+    /// same name and type is NOT a theory symbol: provenance, not spelling,
+    /// is what a consumer (the CIC→HOL lowering) may interpret.
+    TheoryPostulate { name: String, ty: Term },
     /// A [`declare_inductive_indexed`](crate::declare_inductive_indexed) call
     /// (the non-indexed [`declare_inductive`](crate::declare_inductive)
     /// records here too, with an empty index telescope).
@@ -253,6 +262,12 @@ pub struct Env {
     /// paths do not (so a bank built from a raw-assembled `Env` is detected as
     /// incomplete by [`bank_encode`](crate::bank::bank_encode)'s self-check).
     journal: Vec<AdmissionStep>,
+    /// The constants admitted by a [`theory`](crate::theory) prelude installer
+    /// (see [`Env::is_theory_symbol`]). Only the kernel's theory admitter
+    /// inserts here; any later raw [`declare`](Self::declare) of the same name
+    /// removes it, so a name in this set always resolves to the declaration the
+    /// installer made.
+    theory: HashSet<String>,
     /// The conversion memo (the §8 algebraic-JIT cache) — cleared on every
     /// state mutation, reset on clone. See [`Memo`].
     memo: Memo,
@@ -265,6 +280,27 @@ impl Env {
 
     pub fn lookup(&self, name: &str) -> Option<&Decl> {
         self.decls.get(name)
+    }
+
+    /// Whether `name` was admitted by a [`theory`](crate::theory) prelude
+    /// installer ([`install_int_real`](crate::theory::install_int_real) /
+    /// [`install_arith`](crate::theory::install_arith)) — the PROVENANCE a
+    /// consumer must check before giving a constant theory meaning.
+    ///
+    /// A spelling (even with the matching type and `open` modality) is not
+    /// enough: a face that does not install the full prelude leaves names like
+    /// `Nat`, `nat2int` or `Nat.add` free, and a script may declare them at
+    /// exactly the prelude's types. Those are the script's uninterpreted
+    /// symbols. Only the kernel's theory admitter sets this mark, and the bank
+    /// journal carries it ([`AdmissionStep::TheoryPostulate`]).
+    pub fn is_theory_symbol(&self, name: &str) -> bool {
+        self.theory.contains(name)
+    }
+
+    /// Mark `name` as a theory symbol. Only the kernel's theory admitter
+    /// (`check::postulate_theory`) calls this, right after declaring it.
+    pub(crate) fn mark_theory(&mut self, name: &str) {
+        self.theory.insert(name.to_string());
     }
 
     /// The inductive definition named `name`, if any.
@@ -306,6 +342,9 @@ impl Env {
     /// it, and `whnf` no longer trusts how its env was built.
     pub fn declare(&mut self, name: String, decl: Decl) {
         self.memo.clear(); // a new/changed `def` can change δ/ι reduction
+        // Whatever `name` is now, it is no longer what a theory installer
+        // admitted (the theory admitter re-marks it right after this call).
+        self.theory.remove(&name);
         self.decls.insert(name, decl);
     }
 
@@ -378,6 +417,7 @@ impl Env {
     /// shipped with missing declarations).
     pub(crate) fn semantically_eq(&self, other: &Env) -> bool {
         self.decls == other.decls
+            && self.theory == other.theory
             && self.inductives == other.inductives
             && self.ctor_of == other.ctor_of
             && self.groups == other.groups

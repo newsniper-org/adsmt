@@ -7,7 +7,9 @@
 //! A bank stores the [`Env`]'s **admission journal** — the exact ordered
 //! sequence of *checked-admitter inputs* ([`define`](crate::define) /
 //! [`define_mutual`](crate::define_mutual) /
-//! [`postulate`](crate::postulate) /
+//! [`postulate`](crate::postulate) / the theory installers' postulates
+//! ([`AdmissionStep::TheoryPostulate`], re-validated against
+//! [`theory::signature`](crate::theory::signature) and re-marked on load) /
 //! [`declare_inductive_indexed`](crate::declare_inductive_indexed) /
 //! [`declare_mutual`](crate::declare_mutual)). Loading **replays that journal
 //! through the very same checked admitters**, so a loaded `Env` is
@@ -66,7 +68,7 @@ const MAGIC: [u8; 8] = *b"ADIR-BNK";
 /// Wire-format version of the journal encoding. Bump on any change to the
 /// codec (a new `AdmissionStep` / `Term` variant, a field, a tag). A bank with
 /// an unknown version is rejected (⇒ fall through), never mis-decoded.
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 /// A constructor input list — `(ctor name, arg telescope, idx exprs)` per
 /// constructor — matching [`IndSpec::ctors`].
 type CtorTriples = Vec<(String, Vec<Term>, Vec<Term>)>;
@@ -291,6 +293,11 @@ impl Writer {
                 self.str(name);
                 self.term(ty);
             }
+            AdmissionStep::TheoryPostulate { name, ty } => {
+                self.u8(5);
+                self.str(name);
+                self.term(ty);
+            }
             AdmissionStep::Inductive(s) => {
                 self.u8(2);
                 self.indspec(s);
@@ -464,6 +471,7 @@ impl<'a> Reader<'a> {
                 body: self.term(0)?,
             },
             1 => AdmissionStep::Postulate { name: self.str()?, ty: self.term(0)? },
+            5 => AdmissionStep::TheoryPostulate { name: self.str()?, ty: self.term(0)? },
             2 => AdmissionStep::Inductive(self.indspec()?),
             3 => {
                 let n = self.usize()?;
@@ -523,6 +531,11 @@ fn replay(steps: &[AdmissionStep]) -> Result<Env, BankError> {
             }
             AdmissionStep::Postulate { name, ty } => {
                 crate::check::postulate(&mut env, name, ty.clone())
+            }
+            // Re-validated against the theory signature table and re-marked —
+            // the theory mark is re-derived on load like everything else.
+            AdmissionStep::TheoryPostulate { name, ty } => {
+                crate::check::postulate_theory(&mut env, name, ty.clone())
             }
             AdmissionStep::Inductive(s) => crate::inductive::declare_inductive_indexed(
                 &mut env,
@@ -681,7 +694,7 @@ mod tests {
 
     /// The codec faithfully round-trips a journal exercising **every** `Term`
     /// variant (incl. the easy-to-confuse `Elim`/`Match` pair and `MutElim`),
-    /// both `Univ` cases, and all four `AdmissionStep` kinds — independent of
+    /// both `Univ` cases, and every `AdmissionStep` kind — independent of
     /// type-checking (these terms need not be well-typed). The rc.34.1 lesson:
     /// cover every variant through the real codec.
     #[test]
@@ -713,6 +726,12 @@ mod tests {
         let journal = vec![
             AdmissionStep::Define { name: "d".into(), ty: every_term.clone(), body: Term::bound(0) },
             AdmissionStep::Postulate { name: "p".into(), ty: every_term.clone() },
+            AdmissionStep::TheoryPostulate { name: "q".into(), ty: every_term.clone() },
+            AdmissionStep::MutualDefine(vec![crate::env::MutualDefSpec {
+                name: "md".into(),
+                ty: every_term.clone(),
+                body: Term::bound(1),
+            }]),
             AdmissionStep::Inductive(IndSpec {
                 name: "I".into(),
                 params: vec![Term::type_(0)],

@@ -91,10 +91,24 @@ fn lower_arith_ops(t: &Term) -> Term {
     }
 }
 
-/// The `adsmt_ir::theory` binary-operator → SMT-LIB-name map, mirroring
-/// `adsmt-ir-lower::lower`'s `try_arith`. (Int and Real share the symbol; the
-/// operand sorts disambiguate.) Unary `Int.neg`/`abs` are not needed by the
-/// order/positivity laws and are left for the consumer that introduces them.
+/// The `adsmt_ir::theory` binary-operator → SMT-LIB-name map, mirroring the
+/// `Int.*`/`Real.*` rows of `adsmt-ir-lower::lower`'s `try_arith`. (Int and
+/// Real share the symbol; the operand sorts disambiguate.) Unary
+/// `Int.neg`/`abs` are not needed by the order/positivity laws and are left
+/// for the consumer that introduces them.
+///
+/// `try_arith`'s other rows are deliberately absent. The closed carrier
+/// operators (`Nat.add`/`Nat.mul`/`WNat.add`/`WNat.mul`) mean `+`/`*` there
+/// only because that lowering also erases `Nat`/`WNat` to `Int` and asserts
+/// the lower bounds the erasure forgets (see that function), and the
+/// injections `nat2int`/`wnat2int`/`nat2wnat` are erased only for the same
+/// reason. [`lower_arith_ops`] rewrites a NAME and keeps the constant's type,
+/// so a `Nat.add` row here would hand the engine a `+` at `Nat → Nat → Nat`
+/// with no bound. `nat2real`/`wnat2real` are not `try_arith` rows at all: they
+/// are kernel definitions (`λx. int2real (nat2int x)` and the `WNat` one) that
+/// `whnf` unfolds before lowering, and only `int2real` is a row (`to_real`).
+/// A law term over any of these symbols stays uninterpreted here (incomplete,
+/// never unsound).
 fn engine_op_name(kernel: &str) -> Option<&'static str> {
     Some(match kernel {
         "Int.add" | "Real.add" => "+",

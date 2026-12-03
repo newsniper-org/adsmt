@@ -331,3 +331,29 @@ fn nonrecursive_def_inlines() {
     let expect = CTerm::mk_eq(a.clone(), a).unwrap();
     assert!(g.alpha_eq(&expect), "got {g}, want {expect}");
 }
+
+/// `Nat.add`/`Nat.mul`/`WNat.add`/`WNat.mul` and `nat2real`/`wnat2real` are
+/// names of the lu-kb prelude only. SMT-LIB does not reserve them, so a script
+/// may declare them at any type — and they are then that script's
+/// uninterpreted functions, never read as `+`, `*` or `to_real` on the
+/// strength of the spelling.
+#[test]
+fn a_user_symbol_spelled_like_a_lukb_prelude_operator_stays_uninterpreted() {
+    for name in ["Nat.add", "Nat.mul", "WNat.add", "WNat.mul"] {
+        let src = format!(
+            "(declare-fun {name} (Int Int) Int) (declare-const a Int) (declare-const b Int) \
+             (assert (= ({name} a b) ({name} b a)))"
+        );
+        let s = format!("{:?}", lower_ok(&src)[0]);
+        assert!(s.contains(&format!("\"{name}\"")), "`{name}` kept as the user's function: {s}");
+        assert!(!s.contains("\"+\"") && !s.contains("\"*\""), "`{name}` not read as arithmetic: {s}");
+    }
+    for name in ["nat2real", "wnat2real"] {
+        let src = format!(
+            "(declare-fun {name} (Int) Real) (declare-const a Int) (assert (< ({name} a) 1.5))"
+        );
+        let s = format!("{:?}", lower_ok(&src)[0]);
+        assert!(s.contains(&format!("\"{name}\"")), "`{name}` kept as the user's function: {s}");
+        assert!(!s.contains("\"to_real\""), "`{name}` not read as the coercion: {s}");
+    }
+}

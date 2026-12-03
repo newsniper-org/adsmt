@@ -14,6 +14,7 @@ use adsmt_ir_smtlib::elaborate;
 fn verdict(src: &str) -> SatResult {
     let e = elaborate(src).expect("elaborates");
     let lowered = lower(&e.env, &e.goals).expect("lowers");
+    let sat_unreliable = lowered.bound_skipped_any();
     let mut s = Solver::new();
     for d in lowered.datatypes {
         assert!(s.declare_datatype(d), "engine accepts the datatype declaration");
@@ -21,7 +22,14 @@ fn verdict(src: &str) -> SatResult {
     for g in lowered.goals {
         s.assert(g);
     }
-    s.check_sat()
+    match s.check_sat() {
+        // A skipped lower bound makes the lowered query WEAKER than the
+        // kernel's: its `sat` is not a model (see `Lowered::bound_skipped`).
+        SatResult::Sat { .. } if sat_unreliable => {
+            SatResult::Unknown { reason: "a lower bound under a binder was skipped".into() }
+        }
+        r => r,
+    }
 }
 
 /// EUF congruence: `a = b` but `f(a) ≠ f(b)` is **unsat** — the lowered
@@ -694,4 +702,18 @@ fn a_nat_sorted_application_carries_its_positivity() {
         let l = adsmt_ir_lower::lower(&e.env, &e.goals).expect("lowers");
         assert!(l.extra_hyps.is_empty(), "no refinement, no hypothesis: {src}");
     }
+}
+
+/// **Soundness guard**: a script's own `Nat.add` is uninterpreted, so
+/// `Nat.add(1, 2) ≠ 3` is **satisfiable** (z3 and cvc5 agree). Reading the
+/// symbol as `+` because of its spelling would fold the atom to `3 ≠ 3` and
+/// answer `unsat`.
+#[test]
+fn a_user_declared_nat_add_is_not_addition() {
+    let src = "(declare-fun Nat.add (Int Int) Int) \
+               (assert (not (= (Nat.add 1 2) 3)))";
+    assert!(!matches!(verdict(src), SatResult::Unsat { .. }), "must not be unsat");
+    let src = "(declare-fun Nat.mul (Int Int) Int) (declare-const a Int) \
+               (assert (not (= (Nat.mul a 1) (Nat.mul 1 a))))";
+    assert!(!matches!(verdict(src), SatResult::Unsat { .. }), "must not be unsat");
 }

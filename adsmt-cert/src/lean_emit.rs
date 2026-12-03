@@ -129,13 +129,26 @@ pub fn try_emit_lean(cert: &Certificate) -> Result<String, MissingImports> {
     out.push_str("-- One axiom per free term variable, one decl per cert step\n");
     // Target-logic binding, stated per backend rather than copied from the
     // Isabelle one: this is Lean 4's `Prop` on the core prelude — no
-    // Mathlib, and not Isabelle/HOL's `bool`.
-    out.push_str("-- Target logic: Lean 4 `Prop`, core prelude (no Mathlib).\n");
+    // Mathlib, and not Isabelle/HOL's `bool`. EXCEPT when the certificate
+    // mentions `Real`: core Lean has no real numbers, so that file is bound
+    // to Mathlib's `Real` and says so (mirrors the Rocq emitter importing
+    // `Reals` and the Isabelle one importing `Complex_Main`).
+    let real = mentions_real(cert);
+    if real {
+        out.push_str("-- Target logic: Lean 4 `Prop` with Mathlib's `Real` (this certificate mentions `Real`).\n");
+    } else {
+        out.push_str("-- Target logic: Lean 4 `Prop`, core prelude (no Mathlib).\n");
+    }
     out.push_str("-- Build declaration - write this next to the file as `lakefile.toml`:\n");
-    for line in lean_lakefile().lines() {
+    let lake = if real { lean_lakefile_mathlib() } else { lean_lakefile() };
+    for line in lake.lines() {
         out.push_str("--   ");
         out.push_str(line);
         out.push('\n');
+    }
+    // Before every other command: Lean accepts `import` only at the head.
+    if real {
+        out.push_str("import Mathlib.Data.Real.Basic\n");
     }
 
     // Classical-axiom imports (between header and namespace).
@@ -199,6 +212,13 @@ parse in Lean."
 -- context introduces (uninterpreted sorts/functions and datatype\n\
 -- selectors). Nothing else may appear.\n",
     );
+    if real {
+        out.push_str(
+            "-- EXCEPT, because this file imports Mathlib's `Real`:\n\
+-- Mathlib's own foundational axioms (`propext`, `Classical.choice`,\n\
+-- `Quot.sound`) may also be listed. They are Lean's standard axioms, not adsmt's.\n",
+        );
+    }
     out.push_str("#print axioms AdsmtCert.result\n");
     Ok(out)
 }
@@ -740,6 +760,13 @@ fn render_term(t: &Term) -> String {
             ("*", 2) => {
                 return format!("({} * {})", render_term(&args[0]), render_term(&args[1]))
             }
+            // The `Int → Real` coercion (SMT-LIB `to_real`; lu-kb's
+            // `int2real`/`nat2real`/`wnat2real` all lower to it). Lean's
+            // spelling is the core `Int.cast` at Mathlib's `Real`, ascribed
+            // so the target type is never left to inference.
+            ("to_real", 1) if is_int_to_real(t, &args[0]) => {
+                return format!("(Int.cast {} : Real)", render_arg(&args[0]))
+            }
             ("not", 1) => return format!("(¬ {})", render_term(&args[0])),
             ("and", 2) => {
                 return format!("({} ∧ {})", render_term(&args[0]), render_term(&args[1]))
@@ -765,6 +792,14 @@ fn render_term(t: &Term) -> String {
         }
     }
 
+    // An arithmetic literal, ascribed its sort: adsmt spells an `Int` one
+    // `int:k` (or bare `k`) and a `Real` one `1.5` (or `real:1.5`). Neither
+    // `int:1` nor an unascribed `1` is right in Lean — the first does not
+    // parse, the second elaborates at `Nat` when nothing else fixes the type.
+    if let Some((sort, text)) = numeral(t) {
+        return format!("({text} : {sort})");
+    }
+
     match t.kind() {
         TermInner::Var(v) => v.name.clone(),
         TermInner::Const(c) => match c.name.as_str() {
@@ -776,17 +811,7 @@ fn render_term(t: &Term) -> String {
             "false" => "False".to_owned(),
             other => other.to_owned(),
         },
-        TermInner::App(f, x) => {
-            let f_s = render_term(f);
-            let x_s = render_term(x);
-            // Wrap compound argument in parens; bare var/const stays bare.
-            let x_render = if matches!(x.kind(), TermInner::App(..) | TermInner::Lam(..)) {
-                format!("({x_s})")
-            } else {
-                x_s
-            };
-            format!("{f_s} {x_render}")
-        }
+        TermInner::App(f, x) => format!("{} {}", render_term(f), render_arg(x)),
         TermInner::Lam(v, body) => format!(
             "(fun ({} : {}) => {})",
             v.name,
@@ -794,6 +819,69 @@ fn render_term(t: &Term) -> String {
             render_term(body),
         ),
     }
+}
+
+/// An application argument: a compound one is parenthesised, a bare
+/// variable/constant stays bare.
+fn render_arg(x: &Term) -> String {
+    let s = render_term(x);
+    if matches!(x.kind(), TermInner::App(..) | TermInner::Lam(..)) { format!("({s})") } else { s }
+}
+
+/// `head args[0]` is the `Int → Real` coercion: the constant is `to_real`,
+/// its argument is an `Int` and the application is a `Real`. A `to_real` at
+/// any other type is not the coercion and is reported as unmapped.
+pub(crate) fn is_int_to_real(app: &Term, arg: &Term) -> bool {
+    arg.type_of().to_string() == "Int" && app.type_of().to_string() == "Real"
+}
+
+/// An arithmetic literal `t`, as `(sort, signed decimal text)`: an `Int`
+/// constant spelled `int:k` or `k`, or a `Real` constant spelled `d`, `d.f`
+/// or with a `real:` prefix (the spellings `adsmt-theory`'s `int_lit` and
+/// `parse_real_lit` accept). The sort comes from the constant's TYPE, never
+/// from its spelling alone.
+pub(crate) fn numeral(t: &Term) -> Option<(&'static str, String)> {
+    let TermInner::Const(c) = t.kind() else { return None };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (sort, body) = match t.type_of().to_string().as_str() {
+        "Int" => ("Int", c.name.strip_prefix("int:").unwrap_or(&c.name)),
+        "Real" => ("Real", c.name.strip_prefix("real:").unwrap_or(&c.name)),
+        _ => return None,
+    };
+    let magnitude = body.strip_prefix('-').unwrap_or(body);
+    let ok = match (sort, magnitude.split_once('.')) {
+        ("Real", Some((i, f))) => digits(i) && digits(f),
+        _ => digits(magnitude),
+    };
+    ok.then(|| (sort, body.to_owned()))
+}
+
+/// Whether the certificate mentions the `Real` sort anywhere — a term's
+/// variable or constant type, or the declaration context. Core Lean has no
+/// `Real`; such a file needs Mathlib's.
+pub(crate) fn mentions_real(cert: &Certificate) -> bool {
+    fn ty_has_real(ty: &adsmt_core::Type) -> bool {
+        use adsmt_core::Type as T;
+        if let Some((d, c)) = ty.dest_fun() {
+            return ty_has_real(&d) || ty_has_real(&c);
+        }
+        if let T::App(f, a) = ty {
+            return ty_has_real(f) || ty_has_real(a);
+        }
+        ty.to_string() == "Real"
+    }
+    fn walk(t: &Term) -> bool {
+        match t.kind() {
+            TermInner::Var(v) => ty_has_real(&v.ty),
+            TermInner::Const(_) => ty_has_real(&t.type_of()),
+            TermInner::App(f, x) => walk(f) || walk(x),
+            TermInner::Lam(v, b) => ty_has_real(&v.ty) || walk(b),
+        }
+    }
+    let sig = &cert.signature;
+    sig.funs.iter().any(|f| f.result == "Real" || f.params.iter().any(|p| p == "Real"))
+        || sig.datatypes.iter().any(|d| d.field_sorts.iter().flatten().any(|s| s == "Real"))
+        || cert.steps.iter().any(|s| s.result.hyps.iter().any(walk) || walk(&s.result.concl))
 }
 
 /// Render an adsmt [`Type`] as Lean4 syntax.
@@ -907,7 +995,7 @@ mod tests {
         let h = r::assume(&mut b, app).unwrap();
         let cert = b.snapshot(h.step());
         let s = emit_lean(&cert);
-        assert!(s.contains("(x > 5)"), "comparison is not infix:\n{s}");
+        assert!(s.contains("(x > (5 : Int))"), "comparison is not infix:\n{s}");
         assert!(!s.contains("UNMAPPED"), "mapped symbol reported as unmapped:\n{s}");
         assert!(unmapped_constants(&cert).is_empty(), "{:?}", unmapped_constants(&cert));
     }
@@ -1365,15 +1453,110 @@ mod tests {
         let s = result.unwrap();
         assert!(s.contains("open Classical"));
     }
+
+    /// `(>= (to_real n) 1.0)` with `n : Int` and `(>= n int:1)` — the shape
+    /// the lu-kb face now certifies for `const n: Nat / goal: nat2real(n) >= 1.0`
+    /// (`nat2real` unfolds to `int2real (nat2int n)`, which lowers to
+    /// `to_real n`; the `Nat` bound arrives as `n >= int:1`).
+    fn to_real_cert() -> Certificate {
+        use adsmt_core::{Kind, Type};
+        let int_ = Type::const_("Int", Kind::Type);
+        let real = Type::const_("Real", Kind::Type);
+        let ge = |ty: &Type| {
+            Term::const_(
+                ">=",
+                Type::fun(ty.clone(), Type::fun(ty.clone(), Type::bool_()).unwrap()).unwrap(),
+            )
+        };
+        let n = Term::var("n", int_.clone());
+        let to_real = Term::const_("to_real", Type::fun(int_.clone(), real.clone()).unwrap());
+        let rn = Term::app(to_real, n.clone()).unwrap();
+        let real_ge = Term::app(Term::app(ge(&real), rn).unwrap(), Term::const_("1.0", real)).unwrap();
+        let int_ge = Term::app(Term::app(ge(&int_), n).unwrap(), Term::const_("int:1", int_)).unwrap();
+        let mut b = crate::canonical::CertBuilder::default();
+        let _ = r::assume(&mut b, int_ge).unwrap();
+        let h = r::assume(&mut b, real_ge).unwrap();
+        b.snapshot(h.step())
+    }
+
+    #[test]
+    fn to_real_and_numeric_literals_are_mapped_not_passed_through() {
+        let cert = to_real_cert();
+        let s = emit_lean(&cert);
+        assert!(unmapped_constants(&cert).is_empty(), "{:?}", unmapped_constants(&cert));
+        assert!(!s.contains("UNMAPPED"), "{s}");
+        // The Int → Real cast, the Real literal and the Int literal, each at
+        // its own type: a bare `1` would elaborate at `Nat`, and `int:1` does
+        // not parse at all.
+        assert!(s.contains("((Int.cast n : Real) ≥ (1.0 : Real))"), "{s}");
+        assert!(s.contains("(n ≥ (1 : Int))"), "{s}");
+        assert!(!s.contains("int:"), "{s}");
+        // Core Lean has no `Real`: the file must say where it comes from.
+        assert!(s.contains("import Mathlib.Data.Real.Basic"), "{s}");
+        assert!(s.contains("name = \"mathlib\""), "{s}");
+        // `#print axioms` then also lists what Mathlib's `Real` is built on;
+        // the trust-surface note must not claim "nothing else".
+        assert!(s.contains("Mathlib's own foundational axioms"), "{s}");
+    }
+
+    #[test]
+    fn a_certificate_without_real_stays_on_the_core_prelude() {
+        use adsmt_core::{Kind, Type};
+        let int_ = Type::const_("Int", Kind::Type);
+        let ge = Term::const_(
+            ">=",
+            Type::fun(int_.clone(), Type::fun(int_.clone(), Type::bool_()).unwrap()).unwrap(),
+        );
+        let t = Term::app(Term::app(ge, Term::var("n", int_.clone())).unwrap(), Term::const_("-3", int_))
+            .unwrap();
+        let mut b = crate::canonical::CertBuilder::default();
+        let h = r::assume(&mut b, t).unwrap();
+        let s = emit_lean(&b.snapshot(h.step()));
+        assert!(s.contains("(n ≥ (-3 : Int))"), "{s}");
+        assert!(!s.contains("import Mathlib"), "{s}");
+        assert!(s.contains("core prelude (no Mathlib)"), "{s}");
+    }
+
+    #[test]
+    fn to_real_at_another_type_is_not_read_as_the_cast() {
+        // Only the `Int → Real` constant is the coercion; a `to_real` at any
+        // other type is reported, exactly as before.
+        use adsmt_core::{Kind, Type};
+        let real = Type::const_("Real", Kind::Type);
+        let f = Term::const_("to_real", Type::fun(real.clone(), real.clone()).unwrap());
+        let ge = Term::const_(
+            ">=",
+            Type::fun(real.clone(), Type::fun(real.clone(), Type::bool_()).unwrap()).unwrap(),
+        );
+        let x = Term::var("x", real.clone());
+        let t = Term::app(Term::app(ge, Term::app(f, x).unwrap()).unwrap(), Term::const_("0.5", real))
+            .unwrap();
+        let mut b = crate::canonical::CertBuilder::default();
+        let h = r::assume(&mut b, t).unwrap();
+        let cert = b.snapshot(h.step());
+        assert_eq!(unmapped_constants(&cert), vec!["to_real".to_owned()]);
+        assert!(!emit_lean(&cert).contains("Int.cast"));
+    }
 }
 
 /// The Lean build declaration for the emitted file.
 ///
 /// Per constraint (2) rule 4 the Isabelle ROOT is NOT copied here: each
 /// backend states its own target-logic binding. Lean's is a `lakefile.toml`
-/// with no Mathlib dependency — the emit uses only the core prelude.
+/// with no Mathlib dependency — the emit uses only the core prelude — UNLESS
+/// the certificate mentions `Real`, which core Lean does not have; that file
+/// carries [`lean_lakefile_mathlib`] instead.
 pub fn lean_lakefile() -> String {
     "name = \"adsmt_cert\"\ndefaultTargets = [\"AdsmtCert\"]\n\n\
+     [[lean_lib]]\nname = \"AdsmtCert\"\n"
+        .to_owned()
+}
+
+/// [`lean_lakefile`] plus the Mathlib dependency — the build declaration of a
+/// file whose certificate mentions `Real` (core Lean has none).
+pub fn lean_lakefile_mathlib() -> String {
+    "name = \"adsmt_cert\"\ndefaultTargets = [\"AdsmtCert\"]\n\n\
+     [[require]]\nname = \"mathlib\"\nscope = \"leanprover-community\"\n\n\
      [[lean_lib]]\nname = \"AdsmtCert\"\n"
         .to_owned()
 }
@@ -1393,12 +1576,22 @@ pub fn unmapped_constants(cert: &Certificate) -> Vec<String> {
         match t.kind() {
             TermInner::Const(c) => {
                 let n = c.name.as_str();
-                // Numeric literals render as themselves in every target.
-                let numeric = !n.is_empty()
-                    && n.chars().all(|ch| ch.is_ascii_digit() || ch == '-');
+                // Numeric literals: an `Int`/`Real` one renders ascribed (see
+                // [`numeral`]); a bare digit string of any other type still
+                // renders as itself.
+                let numeric = numeral(t).is_some()
+                    || (!n.is_empty() && n.chars().all(|ch| ch.is_ascii_digit() || ch == '-'));
                 if !numeric && !known.contains(&n) && !out.iter().any(|x| x == n) {
                     out.push(n.to_owned());
                 }
+            }
+            // `to_real` is mapped only where `render_term` maps it: applied
+            // to one `Int`, giving a `Real`. Anywhere else it is reported.
+            TermInner::App(f, x)
+                if matches!(f.kind(), TermInner::Const(c) if c.name == "to_real")
+                    && is_int_to_real(t, x) =>
+            {
+                walk(&x, known, out);
             }
             TermInner::App(f, x) => {
                 walk(&f, known, out);

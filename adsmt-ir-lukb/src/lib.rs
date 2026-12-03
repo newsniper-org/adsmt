@@ -43,9 +43,11 @@
 //!   an unrefined `x: T` ≡ `{x: T | nop(x)}` (vacuous, dropped) — a uniformity so
 //!   the refinement-aware logic always sees a predicate.
 //! - **Terms:** propositional (`not`/`and`/`or`/`==>`/`<==>`), `=`/`!=` (`==` is
-//!   the legacy equality alias), chained comparisons (`0 < x < 10`), `Int`/`Real`
-//!   arithmetic (`+ - * /` + the `div`/`mod`/`abs`/`pow`/`odd`/`prime`/`to_real`
-//!   built-in calls), `let x = e in b`, function application `f(args)`, and
+//!   the legacy equality alias), chained comparisons (`0 < x < 10`), arithmetic
+//!   (`+ *` at all four numeric sorts — `Nat` and `WNat` are closed under both;
+//!   `-` at `Int`/`Real`; `/` at `Real`; plus the `div`/`mod`/`abs`/`pow`/`odd`/
+//!   `prime`/`to_real` built-in calls), `let x = e in b`, function application
+//!   `f(args)`, and
 //!   **`solve G by L`** — an in-language proof term of `G` justified by the lemma
 //!   `L` (the structured-proof *cut*): it emits the leaf `L` + the bridge `L ⟹ G`
 //!   (closed over the ambient context) as obligations and yields a proof of `G`.
@@ -62,8 +64,19 @@
 //!   to be threaded out-of-band to the solver later).
 //! - **Elaboration:** `Bool` → `Prop`; arithmetic via [`adsmt_ir::theory`];
 //!   `forall` → `Π`, `exists` → the postulated `Exists`; the numeric injection
-//!   lattice `Nat ⊂ WNat ⊂ Int ⊂ Real` is inserted where a narrower operand meets
-//!   a wider one. The indentation-block item form, collection-membership
+//!   lattice `Nat ⊂ WNat ⊂ Int ⊂ Real` is inserted, upward only, where a
+//!   narrower operand meets a wider one, where an operator the operand's sort
+//!   is not closed under (`-`, unary `-`) or an order comparison needs `Int`,
+//!   where an argument is narrower than its parameter, and where a definition
+//!   body is narrower than its declared return sort. `+` and `*` stay at the
+//!   least upper sort of their operands (`Nat + Nat : Nat`); `/` exists at
+//!   `Real` only. Nothing is ever injected downward: an `Int` where a `Nat` is
+//!   expected is a kernel type error. An integer literal is an `Int` and a
+//!   decimal one a `Real` (that positive integer literals become `Nat` and `0`
+//!   a `WNat`, with sort suffixes, is decided by the owner but not
+//!   implemented). `nat2real`/`wnat2real` are kernel definitions through
+//!   `int2real` (see [`adsmt_ir::theory::install_arith`]). The
+//!   indentation-block item form, collection-membership
 //!   (`x in C`), and the predicate-guard list are later slices.
 //!
 //! See `~/AD1/docs/design/LUKB_SUCCESSOR_SURFACE.md` for the full surface design.

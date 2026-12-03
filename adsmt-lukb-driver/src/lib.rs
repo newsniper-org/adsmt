@@ -246,8 +246,18 @@ fn solve_collecting(
         .cloned()
         .collect();
 
+    // A lowering that had to SKIP a lower bound (a `Nat`/`WNat`-sorted
+    // application under a binder, whose `≥ lo` cannot be hoisted) hands the
+    // engine a WEAKER theory than the kernel's. Its `unsat` stands — the
+    // weaker assumption set is already contradictory — but a model of it need
+    // not respect the missing bound, so its `sat` is no countermodel. Any
+    // skipped bound among the hypotheses taints every goal; one in a goal
+    // taints that goal.
+    let hyps_skipped = hyps.bound_skipped_any();
     let mut overall = Confidence::DefiniteUnsat; // vacuously all-valid
     for (goal_index, g) in goals.goals.iter().enumerate() {
+        let sat_unreliable =
+            hyps_skipped || goals.bound_skipped.get(goal_index).copied().unwrap_or(true);
         solver.push();
         for h in &assumptions {
             solver.assert(h.clone());
@@ -282,7 +292,17 @@ fn solve_collecting(
                         // `lu-smt` does; without either feature this is the historical
                         // native verdict, so behaviour is unchanged by default.
                         let native_conf = if matches!(native, SatResult::Sat { .. }) {
-                            Confidence::DefiniteSat
+                            if sat_unreliable {
+                                if std::env::var_os("ADSMT_LUKB_DEBUG").is_some() {
+                                    eprintln!(
+                                        "[lukb-dbg] goal {goal_index}: native sat downgraded to \
+                                         unknown (a Nat/WNat bound under a binder was skipped)"
+                                    );
+                                }
+                                Confidence::Unknown
+                            } else {
+                                Confidence::DefiniteSat
+                            }
                         } else {
                             Confidence::Unknown
                         };

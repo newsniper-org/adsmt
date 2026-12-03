@@ -411,6 +411,45 @@ pub fn postulate(env: &mut Env, name: &str, ty: Term) -> Result<(), TypeError> {
     Ok(())
 }
 
+/// Admit a **theory-prelude** constant: an `open` postulate exactly like
+/// [`postulate`], recorded as [`AdmissionStep::TheoryPostulate`] and marked as
+/// a theory symbol ([`Env::is_theory_symbol`]).
+///
+/// Crate-private: only the [`theory`](crate::theory) installers (and the bank
+/// replay of their journal steps) reach it, so no face or user declaration can
+/// set the mark. The (name, type) pair must be the theory's own: it is checked
+/// against [`theory::signature`](crate::theory::signature), so even a crafted
+/// journal step cannot mark a constant at any other type.
+///
+/// [`AdmissionStep::TheoryPostulate`]: crate::env::AdmissionStep::TheoryPostulate
+pub(crate) fn postulate_theory(env: &mut Env, name: &str, ty: Term) -> Result<(), TypeError> {
+    match crate::theory::signature(name) {
+        Some(expected) if expected == ty => {}
+        Some(expected) => {
+            return Err(TypeError::Mismatch {
+                expected: format!("{expected} (the theory signature of `{name}`)"),
+                found: ty.to_string(),
+            });
+        }
+        None => {
+            return Err(TypeError::UnknownConst(format!("{name} (not a theory-prelude symbol)")));
+        }
+    }
+    if env.lookup(name).is_some() {
+        return Err(TypeError::DuplicateConst(name.to_string()));
+    }
+    check_numeral_sort(name, &ty)?;
+    let ctx = Ctx::new();
+    infer_univ(env, &ctx, &ty)?;
+    env.record(crate::env::AdmissionStep::TheoryPostulate {
+        name: name.to_string(),
+        ty: ty.clone(),
+    });
+    env.declare(name.to_string(), Decl { ty, modality: Modality::Open });
+    env.mark_theory(name);
+    Ok(())
+}
+
 /// Convenience: infer the type of a closed term in the empty context.
 pub fn type_of(env: &Env, t: &Term) -> Result<Term, TypeError> {
     infer(env, &Ctx::new(), t)

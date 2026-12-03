@@ -86,6 +86,10 @@ fn solve(src: &str) -> (&'static str, String) {
         Ok(l) => l,
         Err(err) => return ("unknown", format!("lower: {err:?}")),
     };
+    // A query lowered with a skipped lower bound (a `Nat`/`WNat` application
+    // under a binder) is over a WEAKER theory: its `unsat` stands, its `sat`
+    // does not (see `adsmt_ir_lower::Lowered::bound_skipped`).
+    let sat_unreliable = lowered.bound_skipped_any();
     let mut s = Solver::new();
     for d in lowered.datatypes {
         if !s.declare_datatype(d) {
@@ -100,6 +104,11 @@ fn solve(src: &str) -> (&'static str, String) {
     }
     match s.check_sat() {
         SatResult::Unsat { .. } => ("unsat", "verified natively".to_owned()),
+        SatResult::Sat { .. } if sat_unreliable => (
+            "unknown",
+            "lower: a Nat/WNat bound under a binder was skipped; the model may violate it"
+                .to_owned(),
+        ),
         SatResult::Sat { .. } => ("sat", "engine found a model".to_owned()),
         // The engine's `Unknown` carries a REASON. Surfacing it is the whole
         // point of this driver's second column: an abstain attributed to a

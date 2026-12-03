@@ -1,19 +1,34 @@
 //! The **arithmetic theory prelude** — the kernel-side `Int`/`Real`/`Nat`/`WNat`
-//! sorts, their arithmetic/comparison operators, the inter-sort injections, and
-//! the number-theory built-ins (`pow`/`mod`/`odd`/`prime`), all installed into an
-//! [`Env`] as **`open` postulates**.
+//! sorts, their arithmetic/comparison operators (including the closed
+//! `Nat`/`WNat` addition and multiplication), the inter-sort injections, and
+//! the number-theory built-ins (`pow`/`mod`/`odd`/`prime`), installed into an
+//! [`Env`] as **`open` theory postulates** — except `nat2real`/`wnat2real`,
+//! which are kernel definitions through `int2real` (see [`install_arith`]).
+//!
+//! ## Provenance
+//!
+//! Every postulate here is admitted through the kernel's theory admitter, which
+//! marks it ([`Env::is_theory_symbol`]) and journals it as
+//! [`AdmissionStep::TheoryPostulate`](crate::AdmissionStep::TheoryPostulate).
+//! A consumer that gives these symbols meaning must check that mark, not the
+//! spelling: the SMT-LIB face installs only [`install_int_real`], so `Nat`,
+//! `nat2int`, `Nat.add`, … are free names there, and a script may declare them
+//! at exactly the types below. The CIC→HOL lowering checks it, and so do the
+//! kernel's own ground folds in [`whnf`](crate::whnf).
 //!
 //! ## Trust boundary
 //!
-//! Everything here is [`Modality::Open`](crate::Modality::Open) (via
-//! [`postulate`](crate::postulate)) — *opaque to the kernel*. The kernel only
-//! **type-checks** arithmetic terms (so `Int.add` applied to two `Int`s is an
-//! `Int`, `Int.lt` is a `Prop`, …); it never *decides* arithmetic
-//! (`2 + 2 = 4` is the **solver's** job, downstream of the CIC→HOL lowering).
-//! So adding this prelude grows **no trusted kernel surface** — there is no new
-//! `TermKind`, no new typing rule, no new conversion rule; literals are
-//! face-postulated opaque constants. A bug here can only mis-type a term (caught
-//! by the kernel) — never manufacture an arithmetic fact.
+//! Everything here is [`Modality::Open`](crate::Modality::Open) — *opaque to the
+//! kernel* — except the two definitional Real injections, whose bodies only
+//! compose other prelude symbols. The kernel **type-checks** arithmetic terms
+//! (so `Int.add` applied to two `Int`s is an `Int`, `Int.lt` is a `Prop`, …);
+//! deciding arithmetic is the **solver's** job, downstream of the CIC→HOL
+//! lowering. There is no new `TermKind` and no new typing rule; literals are
+//! face-postulated opaque constants. The one exception is conversion: `whnf`
+//! folds a GROUND integer comparison, sum, difference or negation of two
+//! numeral constants (`Int.lt 1 2 ↦ true`, `Int.add 1 2 ↦ 3`, and `=` at
+//! `Int`), and only for the operators carrying the theory mark — a
+//! same-spelled constant from anywhere else stays stuck.
 //!
 //! ## The strict `Nat` / `WNat` distinction
 //!
@@ -21,10 +36,30 @@
 //! **included**) are **distinct sorts** — NOT kernel subtypes (the kernel has no
 //! subtyping). The `⊂` chain `Nat ⊂ WNat ⊂ Int ⊂ Real` is realised by the
 //! **explicit total injections** [`NAT2WNAT`], [`WNAT2INT`], [`INT2REAL`] (and
-//! the convenience composites [`NAT2INT`], [`WNAT2REAL`], [`NAT2REAL`]) that a
-//! face inserts where a value of a wider sort is expected — there is no silent
-//! coercion. This is exactly the precision a postulate library needs (choosing
+//! the convenience composites [`NAT2INT`] (postulated), [`WNAT2REAL`] and
+//! [`NAT2REAL`] (defined through `int2real`)) that a face inserts where a
+//! value of a wider sort is expected — there is no silent coercion. This is exactly the precision a postulate library needs (choosing
 //! `Nat` vs `WNat` is the soundness boundary for e.g. Fermat's Last Theorem).
+//!
+//! ## What `Nat` and `WNat` are closed under
+//!
+//! Both are closed under **addition and multiplication**, so each carries its
+//! own [`NAT_ADD`]/[`NAT_MUL`] and [`WNAT_ADD`]/[`WNAT_MUL`] (`S → S → S`): the
+//! sum or product of two `Nat`s is a `Nat` without leaving the sort. Neither is
+//! closed under subtraction or negation (`1 - 2`, `-1`), so those exist only
+//! at `Int`/`Real` and a face reaches them through the injections. There is no
+//! injection downward. Like every operator here these four are opaque to the
+//! kernel; the CIC→HOL lowering gives them the meaning of `Int.add`/`Int.mul`
+//! on the injected operands, and asserts the carrier's lower bound for a
+//! closed sum or product.
+//!
+//! ## Literals
+//!
+//! A numeral is an opaque constant admitted at `Int` or `Real` only, so no
+//! literal, `0` included, is a `Nat` or a `WNat` today. The owner has decided
+//! (2026-11-12) that a positive integer literal will be a `Nat` and `0` a
+//! `WNat`, with the suffixes `wnat`, `int`, `posit`, `nonneg` and `real` for
+//! another reading. That is decided, not implemented.
 //!
 //! See `~/AD1/docs/design/LUKB_SUCCESSOR_SURFACE.md` (§7, §9) for the surface
 //! design this backs.
@@ -41,8 +76,9 @@ pub const WNAT: &str = "WNat";
 pub const NAT2WNAT: &str = "nat2wnat";
 pub const WNAT2INT: &str = "wnat2int";
 pub const INT2REAL: &str = "int2real";
-/// Composite convenience injections (postulated directly so a face need not
-/// build the composition term).
+/// Composite convenience injections (so a face need not build the
+/// composition term): `nat2int` is postulated; `nat2real`/`wnat2real` are
+/// defined as that composition (see [`install_arith`]).
 pub const NAT2INT: &str = "nat2int";
 pub const WNAT2REAL: &str = "wnat2real";
 pub const NAT2REAL: &str = "nat2real";
@@ -59,6 +95,12 @@ pub const INT_LT: &str = "Int.lt";
 pub const INT_LE: &str = "Int.le";
 pub const INT_GT: &str = "Int.gt";
 pub const INT_GE: &str = "Int.ge";
+
+// ── closed Nat / WNat operators (addition and multiplication only) ──────
+pub const NAT_ADD: &str = "Nat.add";
+pub const NAT_MUL: &str = "Nat.mul";
+pub const WNAT_ADD: &str = "WNat.add";
+pub const WNAT_MUL: &str = "WNat.mul";
 
 // ── Real operators ──────────────────────────────────────────────────────
 pub const REAL_ADD: &str = "Real.add";
@@ -87,66 +129,97 @@ fn un(t: Term) -> Term {
     Term::arrow(t.clone(), t)
 }
 
-/// Install **only the SMT-LIB-standard arithmetic** — the `Int` and `Real`
-/// sorts, their operators, and the `int2real` injection. This is what the
-/// SMT-LIB face installs: it must NOT reserve `Nat`/`WNat`/`pow`/`odd`/`prime`,
-/// which are **not** SMT-LIB sorts/symbols (a user may legitimately
-/// `(declare-datatype Nat …)`). All postulates are `open`. Errors with
-/// [`TypeError::DuplicateConst`] if a name is already taken.
-pub fn install_int_real(env: &mut Env) -> Result<(), TypeError> {
-    let int = || Term::cnst(INT);
-    let real = || Term::cnst(REAL);
-
-    postulate(env, INT, Term::type_(0))?;
-    postulate(env, REAL, Term::type_(0))?;
-    postulate(env, INT2REAL, Term::arrow(int(), real()))?;
-
-    for op in [INT_ADD, INT_SUB, INT_MUL, INT_DIV, INT_MOD] {
-        postulate(env, op, binop(int()))?;
-    }
-    postulate(env, INT_NEG, un(int()))?;
-    postulate(env, INT_ABS, un(int()))?;
-    for op in [INT_LT, INT_LE, INT_GT, INT_GE] {
-        postulate(env, op, rel(int()))?;
-    }
-
-    for op in [REAL_ADD, REAL_SUB, REAL_MUL, REAL_DIV] {
-        postulate(env, op, binop(real()))?;
-    }
-    postulate(env, REAL_NEG, un(real()))?;
-    for op in [REAL_LT, REAL_LE, REAL_GT, REAL_GE] {
-        postulate(env, op, rel(real()))?;
-    }
-    Ok(())
-}
-
-/// Install the **full lu-kb-successor arithmetic prelude**: the SMT-LIB core
-/// ([`install_int_real`]) PLUS the strict `Nat`/`WNat` sorts, the inter-sort
-/// injections, and the number-theory built-ins `pow`/`odd`/`prime`. This is
-/// what the lu-kb face installs (the surface uses `Nat`/`WNat`/`pow`/… as
-/// reserved built-ins). All `open`.
-pub fn install_arith(env: &mut Env) -> Result<(), TypeError> {
-    install_int_real(env)?;
-
+/// The **theory signature table**: the type of every constant a theory
+/// installer admits as a theory symbol, or `None` for any other name.
+///
+/// This is the single source of truth for both installers and for the kernel's
+/// theory admitter, which refuses a (name, type) pair not listed here — so a
+/// constant carrying the theory mark ([`Env::is_theory_symbol`]) always has
+/// exactly its theory type. `nat2real`/`wnat2real` are not listed: they are
+/// DEFINITIONS ([`install_arith`]), not postulates, and need no interpretation
+/// of their own.
+pub fn signature(name: &str) -> Option<Term> {
     let int = || Term::cnst(INT);
     let real = || Term::cnst(REAL);
     let nat = || Term::cnst(NAT);
     let wnat = || Term::cnst(WNAT);
+    Some(match name {
+        INT | REAL | NAT | WNAT => Term::type_(0),
+        INT2REAL => Term::arrow(int(), real()),
+        INT_ADD | INT_SUB | INT_MUL | INT_DIV | INT_MOD | POW => binop(int()),
+        INT_NEG | INT_ABS => un(int()),
+        INT_LT | INT_LE | INT_GT | INT_GE => rel(int()),
+        REAL_ADD | REAL_SUB | REAL_MUL | REAL_DIV => binop(real()),
+        REAL_NEG => un(real()),
+        REAL_LT | REAL_LE | REAL_GT | REAL_GE => rel(real()),
+        NAT2WNAT => Term::arrow(nat(), wnat()),
+        WNAT2INT => Term::arrow(wnat(), int()),
+        NAT2INT => Term::arrow(nat(), int()),
+        NAT_ADD | NAT_MUL => binop(nat()),
+        WNAT_ADD | WNAT_MUL => binop(wnat()),
+        ODD | PRIME => Term::arrow(int(), Term::prop()),
+        _ => return None,
+    })
+}
 
-    postulate(env, NAT, Term::type_(0))?;
-    postulate(env, WNAT, Term::type_(0))?;
-
-    postulate(env, NAT2WNAT, Term::arrow(nat(), wnat()))?;
-    postulate(env, WNAT2INT, Term::arrow(wnat(), int()))?;
-    postulate(env, NAT2INT, Term::arrow(nat(), int()))?;
-    postulate(env, WNAT2REAL, Term::arrow(wnat(), real()))?;
-    postulate(env, NAT2REAL, Term::arrow(nat(), real()))?;
-
-    postulate(env, POW, binop(int()))?;
-    postulate(env, ODD, Term::arrow(int(), Term::prop()))?;
-    postulate(env, PRIME, Term::arrow(int(), Term::prop()))?;
-
+/// Admit each of `names` as a theory symbol at its [`signature`] type.
+fn admit(env: &mut Env, names: &[&str]) -> Result<(), TypeError> {
+    for &name in names {
+        let ty = signature(name).expect("every installed name is in the signature table");
+        crate::check::postulate_theory(env, name, ty)?;
+    }
     Ok(())
+}
+
+/// The SMT-LIB-standard core, in admission order.
+const INT_REAL_CORE: &[&str] = &[
+    INT, REAL, INT2REAL, INT_ADD, INT_SUB, INT_MUL, INT_DIV, INT_MOD, INT_NEG, INT_ABS, INT_LT,
+    INT_LE, INT_GT, INT_GE, REAL_ADD, REAL_SUB, REAL_MUL, REAL_DIV, REAL_NEG, REAL_LT, REAL_LE,
+    REAL_GT, REAL_GE,
+];
+
+/// Install **only the SMT-LIB-standard arithmetic** — the `Int` and `Real`
+/// sorts, their operators, and the `int2real` injection. This is what the
+/// SMT-LIB face installs: it must NOT reserve `Nat`/`WNat`/`pow`/`odd`/`prime`
+/// or the `Nat.*`/`WNat.*` operators, which are **not** SMT-LIB sorts/symbols
+/// (a user may legitimately `(declare-datatype Nat …)`). All postulates are
+/// `open` and carry the theory mark ([`Env::is_theory_symbol`]). Errors with
+/// [`TypeError::DuplicateConst`] if a name is already taken.
+pub fn install_int_real(env: &mut Env) -> Result<(), TypeError> {
+    admit(env, INT_REAL_CORE)
+}
+
+/// Install the **full lu-kb-successor arithmetic prelude**: the SMT-LIB core
+/// ([`install_int_real`]) PLUS the strict `Nat`/`WNat` sorts, their closed
+/// addition and multiplication, the inter-sort injections, and the
+/// number-theory built-ins `pow`/`odd`/`prime`. This is what the lu-kb face
+/// installs (the surface uses `Nat`/`WNat`/`pow`/… as reserved built-ins).
+///
+/// Every constant is an `open` theory symbol EXCEPT the two Real injections
+/// out of the refinement carriers, which are kernel **definitions**
+/// (`Modality::Def`, δ-unfolding):
+///
+/// ```text
+/// nat2real  := λx:Nat.  int2real (nat2int x)
+/// wnat2real := λx:WNat. int2real (wnat2int x)
+/// ```
+///
+/// So `nat2real n` is definitionally `int2real (nat2int n)` and a consumer
+/// interprets it through the symbols it already interprets; it needs no
+/// meaning of its own. (There is no surface `def`; this is a kernel definition
+/// only.)
+pub fn install_arith(env: &mut Env) -> Result<(), TypeError> {
+    install_int_real(env)?;
+    admit(env, &[NAT, WNAT, NAT2WNAT, WNAT2INT, NAT2INT])?;
+    for (name, carrier, inj) in [(NAT2REAL, NAT, NAT2INT), (WNAT2REAL, WNAT, WNAT2INT)] {
+        let ty = Term::arrow(Term::cnst(carrier), Term::cnst(REAL));
+        let body = Term::lam(
+            Term::cnst(carrier),
+            Term::app(Term::cnst(INT2REAL), Term::app(Term::cnst(inj), Term::bound(0))),
+        );
+        crate::check::define(env, name, ty, body)?;
+    }
+    admit(env, &[NAT_ADD, NAT_MUL, WNAT_ADD, WNAT_MUL, POW, ODD, PRIME])
 }
 
 /// Whether `env` already has the arithmetic core installed (checks the `Int`
@@ -198,8 +271,63 @@ mod tests {
     fn prelude_installs_and_is_detected() {
         let env = env_with_arith();
         assert!(arith_installed(&env));
-        for s in [INT, REAL, NAT, WNAT, INT_ADD, REAL_DIV, POW, ODD, PRIME, NAT2INT] {
+        for s in [
+            INT, REAL, NAT, WNAT, INT_ADD, REAL_DIV, POW, ODD, PRIME, NAT2INT, NAT_ADD, NAT_MUL,
+            WNAT_ADD, WNAT_MUL,
+        ] {
             assert!(env.lookup(s).is_some(), "missing postulate `{s}`");
+        }
+    }
+
+    #[test]
+    fn closed_nat_and_wnat_operators_stay_in_their_sort() {
+        // `Nat.add n n : Nat`, `WNat.mul w w : WNat`, … — closure is the type.
+        let mut env = env_with_arith();
+        postulate(&mut env, "n", Term::cnst(NAT)).unwrap();
+        postulate(&mut env, "w", Term::cnst(WNAT)).unwrap();
+        for (op, arg, sort) in
+            [(NAT_ADD, "n", NAT), (NAT_MUL, "n", NAT), (WNAT_ADD, "w", WNAT), (WNAT_MUL, "w", WNAT)]
+        {
+            let decl = env.lookup(op).expect("installed");
+            assert!(matches!(decl.modality, Modality::Open), "`{op}` must be an open postulate");
+            let s = Term::cnst(sort);
+            assert_eq!(decl.ty, binop(s.clone()), "`{op}` : S → S → S");
+            let t = Term::apps(Term::cnst(op), [Term::cnst(arg), Term::cnst(arg)]);
+            let ty = infer(&env, &Ctx::new(), &t).unwrap();
+            assert!(is_def_eq(&env, &ty, &s), "`{op}` applied: got {ty}");
+        }
+    }
+
+    #[test]
+    fn closed_operators_take_no_operand_of_another_sort() {
+        // No silent coercion in either direction: a face must insert the
+        // injection (upward) and has nothing to insert downward.
+        let mut env = env_with_arith();
+        postulate(&mut env, "n", Term::cnst(NAT)).unwrap();
+        postulate(&mut env, "w", Term::cnst(WNAT)).unwrap();
+        let one = int_literal(&mut env, "1").unwrap();
+        let (n, w) = (Term::cnst("n"), Term::cnst("w"));
+        // (operator, operands, what is wrong with them)
+        for (op, a, b, why) in [
+            (NAT_ADD, &w, &n, "WNat where Nat is expected"),
+            (NAT_MUL, &n, &one, "Int where Nat is expected"),
+            (WNAT_ADD, &n, &w, "Nat where WNat is expected"),
+            (WNAT_MUL, &w, &one, "Int where WNat is expected"),
+            (INT_ADD, &n, &n, "Nat where Int is expected"),
+        ] {
+            let bad = Term::apps(Term::cnst(op), [a.clone(), b.clone()]);
+            assert!(infer(&env, &Ctx::new(), &bad).is_err(), "`{bad}` must be rejected: {why}");
+        }
+    }
+
+    #[test]
+    fn smtlib_core_does_not_reserve_the_closed_operators() {
+        // `install_int_real` is the SMT-LIB face's prelude; `Nat.add` is an
+        // ordinary user symbol there.
+        let mut env = Env::new();
+        install_int_real(&mut env).unwrap();
+        for s in [NAT, WNAT, NAT_ADD, NAT_MUL, WNAT_ADD, WNAT_MUL] {
+            assert!(env.lookup(s).is_none(), "`{s}` must stay free for SMT-LIB users");
         }
     }
 

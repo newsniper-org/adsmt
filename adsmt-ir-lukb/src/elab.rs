@@ -699,7 +699,7 @@ impl<'p> Elab<'p> {
             other => other.clone(),
         };
         let kret = self.elab_type(&ret_base)?;
-        let mut value_chain = kret;
+        let mut value_chain = kret.clone();
         for s in vsorts.iter().rev() {
             value_chain = K::arrow(s.clone(), value_chain);
         }
@@ -744,6 +744,7 @@ impl<'p> Elab<'p> {
                     ctx.push((vn.clone(), vs.clone()));
                 }
                 let kbody = self.elab_term(&mut ctx, b)?;
+                let kbody = self.inject_result(&ctx, kbody, &kret)?;
                 let mut lam = kbody;
                 for s in vsorts.iter().rev() {
                     lam = K::lam(s.clone(), lam);
@@ -924,6 +925,7 @@ impl<'p> Elab<'p> {
             }
             let kbody = self.elab_term(&mut ctx, b)?;
             let kret = self.elab_type(ret)?;
+            let kbody = self.inject_result(&ctx, kbody, &kret)?;
             let body_ty = infer(&self.env, &kernel_ctx(&ctx), &kbody)?;
             if !is_def_eq(&self.env, &body_ty, &kret) {
                 return Err(unsupported(format!(
@@ -1179,10 +1181,10 @@ impl<'p> Elab<'p> {
             S::Neg(a) => {
                 let ka = self.elab_term(ctx, a)?;
                 let s = infer(&self.env, &kernel_ctx(ctx), &ka)?;
-                // `Nat`/`WNat` have no negation (the result is not in the
-                // sort): inject to `Int` first, so `-n` is `-(nat2int n)`.
+                // `Nat`/`WNat` are not closed under negation: inject to `Int`
+                // first, so `-n` is `-(nat2int n)`.
                 let (ka, s) = match numeric_rank(&self.env, &s) {
-                    Some(r) if r < 2 => (inject(ka, r, 2), K::cnst(theory::INT)),
+                    Some(r) if r < RANK_INT => (inject(ka, r, RANK_INT), K::cnst(theory::INT)),
                     _ => (ka, s),
                 };
                 let op = if is_int(&self.env, &s) {
@@ -1299,8 +1301,10 @@ impl<'p> Elab<'p> {
         for (n, s) in vnames.iter().zip(&vsorts) {
             ctx.push((n.clone(), s.clone()));
         }
-        let mut term = self.elab_term(ctx, body)?;
+        let term = self.elab_term(ctx, body);
+        let term = term.and_then(|t| self.inject_result(ctx, t, &kret));
         ctx.truncate(saved_len);
+        let mut term = term?;
 
         for s in vsorts.iter().rev() {
             term = K::lam(s.clone(), term);
@@ -1873,7 +1877,7 @@ impl<'p> Elab<'p> {
         let sb = infer(&self.env, &kernel_ctx(ctx), &kb)?;
         // the type-relation gates (F2): `=`/`!=` are Eq-gated (same sort) /
         // PartialEq-gated (cross sort); comparisons are PartialOrd-gated. The
-        // arithmetic ops stay lattice-governed by `unify_sorts` alone.
+        // arithmetic ops are governed by the numeric lattice alone.
         match op {
             BinOp::Eq | BinOp::Ne => {
                 if is_def_eq(&self.env, &sa, &sb) {
@@ -1887,20 +1891,25 @@ impl<'p> Elab<'p> {
             }
             _ => {}
         }
-        // Arithmetic and order comparisons lift BOTH operands straight to
-        // `max(rank, Int)`: `Nat`/`WNat` carry no `+ - * /` of their own (the
-        // sum of two `Nat`s is an `Int`; calling it a `Nat` would smuggle in a
-        // closure axiom). `=`/`!=` keep the least upper sort.
+        // Where the two operands meet:
+        //
+        // * `+` `*` `=` `!=` — at the LEAST UPPER sort of the two. `Nat` and
+        //   `WNat` are closed under addition and multiplication, so
+        //   `Nat + Nat` is a `Nat` (`Nat.add`) and `WNat * WNat` a `WNat`.
+        // * `-` `/` and the order comparisons — at `max(least upper sort,
+        //   Int)`. `Nat`/`WNat` are not closed under subtraction (`1 - 2`), so
+        //   a difference is an `Int` (or a `Real`); `/` exists at `Real` only
+        //   and is refused at `Int` below; a comparison's operand sort is not
+        //   observable in its `Prop` result, so it is read at `Int`/`Real`,
+        //   where the comparison constants live.
         let (ka, kb, s) = match op {
-            BinOp::Lt
-            | BinOp::Le
-            | BinOp::Gt
-            | BinOp::Ge
-            | BinOp::Add
-            | BinOp::Sub
-            | BinOp::Mul
-            | BinOp::Div => self.lift_arith(ka, kb, sa, sb)?,
-            _ => self.unify_sorts(ka, kb, sa, sb)?,
+            BinOp::Add | BinOp::Mul | BinOp::Eq | BinOp::Ne => {
+                self.unify_sorts(ka, kb, sa, sb)?
+            }
+            BinOp::Sub | BinOp::Div | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                self.unify_sorts_at_least_int(ka, kb, sa, sb)?
+            }
+            BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Iff => unreachable!(),
         };
         match op {
             BinOp::Eq => Ok(K::apps(K::cnst("="), [s, ka, kb])),
@@ -1931,17 +1940,24 @@ impl<'p> Elab<'p> {
         Ok((self.elab_term(ctx, l)?, self.elab_term(ctx, r)?))
     }
 
-    /// Operand reconciliation for arithmetic and order comparisons: both
-    /// numeric operands are injected directly from their own rank to
-    /// `max(rank_a, rank_b, Int)`, and the common sort is that target
-    /// (`Int` or `Real`, never `Nat`/`WNat`). Non-numeric operands fall back to
+    /// [`Self::unify_sorts`] for the operators `Nat`/`WNat` are NOT closed
+    /// under (`-`, and `/`) and for the order comparisons: both numeric
+    /// operands are injected directly from their own rank to
+    /// `max(rank_a, rank_b, Int)`, and the common sort is that target (`Int`
+    /// or `Real`, never `Nat`/`WNat`). Non-numeric operands fall back to
     /// [`Self::unify_sorts`] (which rejects them unless def-eq).
-    fn lift_arith(&self, ka: K, kb: K, sa: K, sb: K) -> Result<(K, K, K), FaceError> {
+    fn unify_sorts_at_least_int(
+        &self,
+        ka: K,
+        kb: K,
+        sa: K,
+        sb: K,
+    ) -> Result<(K, K, K), FaceError> {
         match (numeric_rank(&self.env, &sa), numeric_rank(&self.env, &sb)) {
             (Some(ra), Some(rb)) => {
-                let to = ra.max(rb).max(2);
+                let to = ra.max(rb).max(RANK_INT);
                 let lift = |t: K, r: u8| if r < to { inject(t, r, to) } else { t };
-                let sort = K::cnst(if to == 2 { theory::INT } else { theory::REAL });
+                let sort = K::cnst(if to == RANK_INT { theory::INT } else { theory::REAL });
                 Ok((lift(ka, ra), lift(kb, rb), sort))
             }
             _ => self.unify_sorts(ka, kb, sa, sb),
@@ -1981,11 +1997,28 @@ impl<'p> Elab<'p> {
         Ok(out)
     }
 
+    /// Inject a definition BODY up to its declared return sort when the body's
+    /// own numeric sort is strictly narrower: `fn f(x: Nat): Int = x + x` has
+    /// a `Nat` body, so the definition is `nat2int (x + x)`. The same
+    /// upward-only rule as [`Self::inject_args`], at the other end of a
+    /// function — a body wider than the declared sort, or of a non-numeric
+    /// sort, is left for the kernel to reject.
+    fn inject_result(&self, ctx: &[(String, K)], body: K, ret: &K) -> Result<K, FaceError> {
+        let Some(rr) = numeric_rank(&self.env, ret) else { return Ok(body) };
+        let sb = infer(&self.env, &kernel_ctx(ctx), &body)?;
+        Ok(match numeric_rank(&self.env, &sb) {
+            Some(rb) if rb < rr => inject(body, rb, rr),
+            _ => body,
+        })
+    }
+
     /// Reconcile two operand sorts via the numeric injection lattice
     /// (`Nat ⊂ WNat ⊂ Int ⊂ Real`): equal sorts pass through; a narrower numeric
     /// operand is injected up to the wider sort (the design's
     /// elaborator-inserts-injections rule); otherwise the operands are rejected.
-    /// Returns the (possibly coerced) operand terms and their common sort.
+    /// Returns the (possibly coerced) operand terms and their common sort — the
+    /// LEAST UPPER sort of the two, so two `Nat`s stay at `Nat`. This is the
+    /// rule for `+`, `*`, `=`, `!=`, `if` branches and `match` arms.
     fn unify_sorts(&self, ka: K, kb: K, sa: K, sb: K) -> Result<(K, K, K), FaceError> {
         if is_def_eq(&self.env, &sa, &sb) {
             return Ok((ka, kb, sa));
@@ -2565,10 +2598,21 @@ fn is_prime_u64(n: u64) -> bool {
     true
 }
 
+/// Positions in the numeric injection lattice `Nat ⊂ WNat ⊂ Int ⊂ Real`.
+const RANK_NAT: u8 = 0;
+const RANK_WNAT: u8 = 1;
+const RANK_INT: u8 = 2;
+const RANK_REAL: u8 = 3;
+
 /// The position of a numeric sort in the injection lattice
 /// `Nat(0) ⊂ WNat(1) ⊂ Int(2) ⊂ Real(3)`, or `None` for a non-numeric sort.
 fn numeric_rank(env: &Env, s: &K) -> Option<u8> {
-    for (name, r) in [(theory::NAT, 0u8), (theory::WNAT, 1), (theory::INT, 2), (theory::REAL, 3)] {
+    for (name, r) in [
+        (theory::NAT, RANK_NAT),
+        (theory::WNAT, RANK_WNAT),
+        (theory::INT, RANK_INT),
+        (theory::REAL, RANK_REAL),
+    ] {
         if is_def_eq(env, s, &K::cnst(name)) {
             return Some(r);
         }
@@ -2577,16 +2621,17 @@ fn numeric_rank(env: &Env, s: &K) -> Option<u8> {
 }
 
 /// Inject a term of numeric rank `from` up to rank `to` (`from < to`) via the
-/// single prelude injection constant for that pair.
+/// single prelude injection constant for that pair. There is no injection
+/// downward.
 fn inject(t: K, from: u8, to: u8) -> K {
     let inj = match (from, to) {
-        (0, 1) => theory::NAT2WNAT,
-        (0, 2) => theory::NAT2INT,
-        (0, 3) => theory::NAT2REAL,
-        (1, 2) => theory::WNAT2INT,
-        (1, 3) => theory::WNAT2REAL,
-        (2, 3) => theory::INT2REAL,
-        _ => unreachable!("inject: from < to over {{0,1,2,3}}"),
+        (RANK_NAT, RANK_WNAT) => theory::NAT2WNAT,
+        (RANK_NAT, RANK_INT) => theory::NAT2INT,
+        (RANK_NAT, RANK_REAL) => theory::NAT2REAL,
+        (RANK_WNAT, RANK_INT) => theory::WNAT2INT,
+        (RANK_WNAT, RANK_REAL) => theory::WNAT2REAL,
+        (RANK_INT, RANK_REAL) => theory::INT2REAL,
+        _ => unreachable!("inject: from < to over the four numeric ranks"),
     };
     K::app(K::cnst(inj), t)
 }
@@ -2613,23 +2658,24 @@ fn arith_rel(env: &Env, op: BinOp, s: &K) -> Option<&'static str> {
     })
 }
 
-/// The arithmetic constant for `op` at sort `s`. `/` is Real-only (`div`/`mod`
-/// are written as calls, §built-ins).
+/// The arithmetic constant for `op` at sort `s`, or `None` when that sort has
+/// no such operator. `+` and `*` exist at all four numeric sorts (`Nat` and
+/// `WNat` are closed under both); `-` at `Int` and `Real` only (`Nat`/`WNat`
+/// are not closed under it); `/` at `Real` only (`Int` division is the
+/// `div`/`mod` calls, §built-ins).
 fn arith_binop(env: &Env, op: BinOp, s: &K) -> Option<&'static str> {
-    let int = is_int(env, s);
-    if !int && !is_real(env, s) {
-        return None;
-    }
-    Some(match op {
-        BinOp::Add => if int { theory::INT_ADD } else { theory::REAL_ADD },
-        BinOp::Sub => if int { theory::INT_SUB } else { theory::REAL_SUB },
-        BinOp::Mul => if int { theory::INT_MUL } else { theory::REAL_MUL },
-        BinOp::Div => {
-            if int {
-                return None; // Int division is the `div`/`mod` calls, not `/`
-            }
-            theory::REAL_DIV
-        }
+    Some(match (op, numeric_rank(env, s)?) {
+        (BinOp::Add, RANK_NAT) => theory::NAT_ADD,
+        (BinOp::Add, RANK_WNAT) => theory::WNAT_ADD,
+        (BinOp::Add, RANK_INT) => theory::INT_ADD,
+        (BinOp::Add, RANK_REAL) => theory::REAL_ADD,
+        (BinOp::Mul, RANK_NAT) => theory::NAT_MUL,
+        (BinOp::Mul, RANK_WNAT) => theory::WNAT_MUL,
+        (BinOp::Mul, RANK_INT) => theory::INT_MUL,
+        (BinOp::Mul, RANK_REAL) => theory::REAL_MUL,
+        (BinOp::Sub, RANK_INT) => theory::INT_SUB,
+        (BinOp::Sub, RANK_REAL) => theory::REAL_SUB,
+        (BinOp::Div, RANK_REAL) => theory::REAL_DIV,
         _ => return None,
     })
 }

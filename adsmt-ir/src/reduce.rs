@@ -316,11 +316,13 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                     // reading it decided equality of two opaque constants by
                     // their spelling — `whnf((= S "1" "2"))` returned `false`
                     // for an uninterpreted `S`. The numeral convention only
-                    // licenses the fold at an arithmetic sort.
+                    // licenses the fold at an arithmetic sort — the theory's
+                    // own `Int`, not a sort that merely shares its spelling.
                     if name == "="
                         && args.len() == 3
                         && is_open_const(env, "=")
                         && matches!(args[0].kind(), TermKind::Const(c) if c == theory::INT)
+                        && env.is_theory_symbol(theory::INT)
                     {
                         let a = whnf(env, &args[1]);
                         let b = whnf(env, &args[2]);
@@ -331,7 +333,12 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                             }
                         }
                     }
-                    if name == theory::INT_LT && args.len() == 2 {
+                    // The ground integer folds below give δ-content to the
+                    // arithmetic theory's OWN operators, so each is gated on
+                    // the theory installer's mark (`Env::is_theory_symbol`),
+                    // not on the spelling: a same-named constant anyone else
+                    // declared is opaque and stays stuck.
+                    if name == theory::INT_LT && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
                         if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
@@ -341,7 +348,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                             }
                         }
                     }
-                    if name == theory::INT_LE && args.len() == 2 {
+                    if name == theory::INT_LE && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
                         if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
@@ -351,7 +358,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                             }
                         }
                     }
-                    if name == theory::INT_GT && args.len() == 2 {
+                    if name == theory::INT_GT && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
                         if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
@@ -361,7 +368,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                             }
                         }
                     }
-                    if name == theory::INT_GE && args.len() == 2 {
+                    if name == theory::INT_GE && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
                         if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
@@ -371,7 +378,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                             }
                         }
                     }
-                    if name == theory::INT_ADD && args.len() == 2 {
+                    if name == theory::INT_ADD && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
                         if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
@@ -383,7 +390,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                             }
                         }
                     }
-                    if name == theory::INT_SUB && args.len() == 2 {
+                    if name == theory::INT_SUB && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
                         if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
@@ -395,7 +402,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                             }
                         }
                     }
-                    if name == theory::INT_NEG && args.len() == 1 {
+                    if name == theory::INT_NEG && args.len() == 1 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         if let Some(x) = as_int_literal(&a) {
                             if let Some(neg) = x.checked_neg() {

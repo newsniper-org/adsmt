@@ -566,7 +566,9 @@ the celebrated number-theory statements in the Tier-0/1 expressible fragment.
 > *not* a kernel relation: `Nat`/`WNat`/`Int` must be **postulated sorts** with
 > explicit total injection constants (`nat2int`, `wnat2int`, …) the elaborator
 > inserts, and arithmetic (`+`, `pow`) lives at `Int` so every `Nat`-binder use is
-> wrapped. **This makes all of §7's number-theory examples Tier-1 (Int-theory)
+> wrapped. *(Superseded for `+` and `*` on 2026-11-12: `Nat` and `WNat` are
+> closed under both and have their own operators; `pow` and `-` still live at
+> `Int`. See §13.)* **This makes all of §7's number-theory examples Tier-1 (Int-theory)
 > work that does not exist yet** — they are *writable* in the surface but not
 > solver-checkable, and the whole §7 layer is gated on the adsmt-ir Int slice
 > (#317). See §9.
@@ -1099,7 +1101,17 @@ Also fixed here (pre-existing): the printer wrote `(a = b) = c` as `a = b = c`
 `a ==> b ==> c` (read back right-nested). Both now get parentheses; the corpus
 print/parse round trip, which failed for 209 of 217 files, now holds for all.
 
-## 13. Upward numeric injections in arithmetic and application (LANDED 2026-11-12)
+## 13. Numeric sorts in arithmetic and application (first version LANDED 2026-11-12; the correction is implemented but NOT committed)
+
+**Status (2026-11-12).** What is committed is the first version (`f311df75`),
+in which `Nat + Nat` has sort `Int`. The corrected rules below are implemented
+in the working tree on top of `8cc91a20` and are **not committed**. That tree
+builds (`cargo build -p adsmtc`), its scoped test suites pass (`adsmt-ir`,
+`adsmt-ir-lukb`, `adsmt-ir-lower`, `adsmt-lukb-driver`, `adsmtc`, `adsmtr`,
+`adsmt-class`, plus the `-- --ignored` pass), and the closure differential
+(`NAT_WNAT_REFINEMENT_COLLAPSE.md` §6) has run against it with no wrong verdict.
+Everything below describes what that working-tree `adsmtc` does. Whoever
+commits it replaces this paragraph with the commit hash.
 
 Before this, the elaborator inserted an injection only where two operands of
 different numeric sorts met. Two operands of the same narrow sort were left
@@ -1112,25 +1124,138 @@ forall x: Nat. exists y: Nat. y > x   comparison on non-numeric sort `Nat`
 forall x n: Nat. pow(x, n) > 0        expected `Int`, found `Nat`
 ```
 
-The rules now:
+**History.** The first version of this section (commit `f311df75`) lifted both
+operands of every arithmetic operator to `max(sort, Int)`, so `Nat + Nat` had
+sort `Int`. Its stated reason was that calling the sum a `Nat` "would assert
+closure without a proof". That was wrong, and the owner corrected it on
+2026-11-12: **`Nat` is closed under addition and multiplication.** So is
+`WNat`. The rules below are the corrected ones.
 
-1. **Arithmetic and order comparisons** (`+ - * /`, `< <= > >=`) lift both
-   operands straight from their own sort to `max(sort_a, sort_b, Int)`. The
-   result of arithmetic on `Nat`/`WNat` therefore has sort `Int`, never `Nat`:
-   `Nat` has no operations of its own, and giving `x + y` the sort `Nat`
-   would assert closure without a proof. `/` stays `Real`-only.
-2. **`=` and `!=`** keep the least upper sort (two `Nat`s compare at `Nat`).
-3. **Unary `-`** on `Nat`/`WNat` injects to `Int` first.
-4. **Applications** (the builtin heads `pow`/`odd`/`prime`/`abs`/`div`/`mod`/
+The lattice is `Nat ⊂ WNat ⊂ Int ⊂ Real`, with `Nat = {1, 2, …}` and
+`WNat = {0, 1, …}`.
+
+1. **`+` and `*`** are taken at the **least upper sort** of the two operands,
+   and the result has that sort. The narrower operand is injected upward.
+
+   | operands | result | kernel operator |
+   |---|---|---|
+   | `Nat`, `Nat` | `Nat` | `Nat.add` / `Nat.mul` |
+   | `WNat`, `WNat` and `Nat`, `WNat` | `WNat` | `WNat.add` / `WNat.mul` |
+   | anything with `Int` (no `Real`) | `Int` | `Int.add` / `Int.mul` |
+   | anything with `Real` | `Real` | `Real.add` / `Real.mul` |
+
+   `Nat.add`, `Nat.mul`, `WNat.add`, `WNat.mul` are kernel prelude postulates
+   of type `S → S → S` (`adsmt-ir/src/theory.rs`), reserved like every other
+   prelude constant: no declaration form can redeclare them, backtick-quoted
+   or not.
+2. **`-`** is taken at `max(least upper sort, Int)`: `Nat` and `WNat` are not
+   closed under subtraction (`1 - 2`), so a difference is an `Int` or a `Real`.
+3. **Unary `-`** on `Nat`/`WNat` injects to `Int` first, for the same reason.
+4. **`/`** exists at `Real` only. Two operands below `Real` meet at `Int`, where
+   it is refused (`Int` division is the `div`/`mod` calls).
+5. **Order comparisons** (`< <= > >=`) are read at `max(least upper sort, Int)`.
+   The result is a `Prop`, so the sort a comparison is read at cannot be
+   observed; `Int` and `Real` are where the comparison constants live.
+6. **`=` and `!=`** keep the least upper sort (two `Nat`s compare at `Nat`).
+7. **Applications** (the builtin heads `pow`/`odd`/`prime`/`abs`/`div`/`mod`/
    `to_real`, declared functions, and applied terms): an argument whose
    numeric sort is strictly narrower than the parameter's numeric sort is
-   wrapped in the injection for that pair.
+   wrapped in the injection for that pair. The builtins keep their `Int`
+   signatures, so `pow(x + y, n)` over `Nat`s is `pow(nat2int(x + y),
+   nat2int(n))`.
+8. **Definition bodies** (`fn` with a body, a `fn` in an `and fn` group, an
+   anonymous `fn`): a body whose numeric sort is strictly narrower than the
+   declared return sort is wrapped the same way. `fn d(x: Nat): Int = x + x` is
+   `nat2int(x + x)`. This rule exists because of rule 1: such a body was an
+   `Int` under the first version and is a `Nat` now, and without it the
+   definition would stop elaborating. It is implemented as stated and accepts
+   more than rule 1 needs: `fn f(x: Nat): Int = x` elaborates to
+   `λ:Nat. nat2int #0` and `fn f(x: Int): Real = x` to `λ:Int. int2real #0`,
+   although neither contains `+` or `*` and the first version rejected both.
+   It injects upward only. The owner's correction spoke of `+` and `*` alone;
+   whether this broader rule stays has not been confirmed by the owner.
 
-Nothing is injected downward (`Int` where `Nat` is expected, `Real` where
-`Int` is expected) — those stay kernel type errors. The implicit spelling and
-the hand-written `nat2int(…)` spelling elaborate to the same hash-consed
-kernel term (`adsmt-ir-lukb/tests/nat_lift.rs`).
+Nothing is injected downward, anywhere. `Int` where `Nat` is expected and
+`Real` where `Int` is expected stay kernel type errors, so with
+`fn f(x: Nat): Int`:
 
-Not changed: `Real` injections from `Nat`/`WNat` still use `nat2real`/
-`wnat2real` (lowering treats them as uninterpreted; whether to build them as
-`int2real(nat2int x)` is an open owner decision).
+```
+f(n + m)   f(n * m)      elaborate — a Nat sum and a Nat product are Nats
+f(n - m)   f(-n)         expected `Nat`, found `Int`
+f(w + w)                 expected `Nat`, found `WNat`     (w: WNat)
+f(n + 1)                 expected `Nat`, found `Int`
+```
+
+The last line follows from an integer literal having sort `Int`: `n + 1` is an
+`Int` sum, and so `fn s(x: Nat): Nat = x + 1` is refused as well. The kernel
+admits a numeral-spelled constant at `Int` and `Real` only, so today no
+literal, `0` included, is a `Nat` or a `WNat`; an integer literal is an `Int`
+and a decimal one a `Real`.
+
+**Literal sorts: decided, not implemented.** The owner has decided
+(2026-11-12) that a positive integer literal will have sort `Nat` and `0`
+sort `WNat`, with the suffixes `wnat`, `int`, `posit`, `nonneg` and `real`
+for choosing another reading. None of this is implemented: the lexer, the
+elaborator and the kernel's numeral rule are unchanged, and every example in
+this section shows today's behaviour.
+
+The implicit spelling and the hand-written spelling (`nat2int(…)`,
+`` `Nat.add`(…) ``) elaborate to the same hash-consed kernel term
+(`adsmt-ir-lukb/tests/nat_lift.rs`).
+
+**Lowering** (`adsmt-ir-lower`, `NAT_WNAT_REFINEMENT_COLLAPSE.md` §3d).
+`Nat`/`WNat` lower to the `Int` solver sort, so the closed operators lower to
+the same `+`/`*` as `Int.add`/`Int.mul`: `Nat.add x y` and
+`Int.add (nat2int x) (nat2int y)` are one core term.
+
+- A **product** that mentions no bound variable gets the carrier's lower bound
+  as an asserted hypothesis (`n * m ≥ 1` for two `Nat` constants, `≥ 0` for
+  `WNat`): the nonlinear fact the solver would otherwise have to find.
+- A **sum** that mentions no bound variable gets the carrier's lower bound
+  too (owner decision 2026-12-03, provisional). Its bound follows from the
+  operands' bounds by linear arithmetic, but the engine does not derive it
+  through nested sums (`n ≥ 1, m ≥ 1 ⊢ (n + m) + n ≥ 1` is `unknown` even at
+  plain `Int` without it). Measured on the closure differential (seeds `7731`
+  and `20261112`, 400 each):
+
+  | sum bound | `unsat` kept (of the 15 that need it) | lost `sat` |
+  |---|---|---|
+  | none (2026-11-12 decision) | 0 | — |
+  | asserted (current) | 15 | 1 (seed 7731 case 98) |
+  | conditional `a ≥ lo ∧ b ≥ lo ⟹ a + b ≥ lo` | 12 | 1 (the same) |
+
+  All 15 are `unsat` per z3 and cvc5; case 98 is `sat` per both. The lost
+  `sat` comes from an atom on a compound sum stopping the engine from
+  finding a countermodel, under either form. No choice gives a wrong answer.
+- **Under a binder**, a product that mentions a bound variable gets nothing:
+  its bound follows from the operands' guards, which are in scope. An opaque
+  `Nat`/`WNat`-valued application (a function result, a selector, a `match`
+  field) that mentions a bound variable cannot have its bound hoisted either,
+  and there nothing else states it, so the goal is lowered over a weaker
+  theory. The lowering flags it (`Lowered::bound_skipped`), and every
+  consumer (the `adsmtc` driver, `lukb_solve`, `lower_solve`) turns that goal's
+  `sat` into `unknown`; a flagged hypothesis does so for every goal. `unsat`
+  stands. An application under a binder that mentions none of the binder's
+  variables is closed and gets its bound like one at top level.
+
+`nat2real`/`wnat2real` are **kernel definitions**, not postulates:
+`nat2real := λx:Nat. int2real (nat2int x)` and the `WNat` one through
+`wnat2int` (`adsmt-ir/src/theory.rs`, `install_arith`). The elaborator still
+emits the constant `nat2real`; `whnf` unfolds it, so the lowering only ever
+sees `int2real`, which becomes `to_real` on the erased operand. There is no
+surface `def`: these two are definitions in the kernel prelude only.
+
+**Prelude recognition is by provenance, not spelling.** A theory installer
+marks every symbol it admits (`Env::is_theory_symbol`, carried through the AOT
+bank journal), and the lowering interprets a `Nat`/`WNat`/`Int`/`Real` sort or
+an arithmetic operator only if it carries that mark; the kernel's own ground
+folds in `whnf` (`Int.lt 1 2`, `Int.add 1 2`, …) are gated the same way. A
+same-spelled symbol from anywhere else is an ordinary uninterpreted function
+(`NAT_WNAT_REFINEMENT_COLLAPSE.md` §4).
+
+**Certificates.** `to_real` now appears in lu-kb certificates (from
+`nat2real`, `wnat2real` and `int2real`). The three prover emitters map it:
+Lean as `(Int.cast x : Real)` with Mathlib's `Real` (core Lean has none, so
+such a file imports `Mathlib.Data.Real.Basic`), Rocq as `IZR`, Isabelle as
+`real_of_int` under `Complex_Main`. Integer and real literals are emitted at
+their sort in all three.

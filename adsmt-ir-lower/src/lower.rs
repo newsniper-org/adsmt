@@ -17,14 +17,28 @@
 //! engine an atom it would close unsoundly. This is the native-CLI text
 //! preprocessing the lowering path bypasses, replicated soundly (it only ever
 //! replaces an under-determined atom with its true value); see [`as_int_lit`] /
-//! [`fold_int_binop`]. `int2real` and `pow` / `odd` / `prime` are NOT
+//! [`fold_int_binop`]. `pow` / `odd` / `prime` are NOT
 //! theory-mapped: they fall through to **EUF** (an uninterpreted function —
 //! sound, since it can never manufacture an arithmetic fact, but incomplete; a
-//! later slice). The `Nat`/`WNat` injections (`nat2int`/`wnat2int`/`nat2wnat`)
-//! are NOT EUF — they lower to the **identity** (the §3b refinement-collapse):
+//! later slice). The Real injection `int2real` lowers to the engine's
+//! `to_real`; `nat2real`/`wnat2real` are kernel definitions through it
+//! (`λx. int2real (nat2int x)`) and reach it by `whnf`. The `Int`-internal injections
+//! (`nat2int`/`wnat2int`/`nat2wnat`)
+//! are NOT EUF either — they lower to the **identity** (the §3b refinement-collapse):
 //! a `Nat`/`WNat` variable reaches the engine as a bare `Int` Var carrying its
 //! **positivity guard** (`Nat ⟹ x≥1`, `WNat ⟹ x≥0`), emitted at binders and free
-//! constants in the canonical `(>= var lo)` orientation. So the **lu-kb type
+//! constants in the canonical `(>= var lo)` orientation. The carriers' own
+//! closed operators (`Nat.add`/`Nat.mul`/`WNat.add`/`WNat.mul`) lower to the
+//! same `+`/`*` as `Int.add`/`Int.mul` (§3d); a closed sum or product carries
+//! the carrier's lower bound like any other `Nat`/`WNat`-sorted application
+//! (for a sum it is linear in the operands', but the engine does not derive it
+//! through nested sums — see [`Lowerer::try_arith`]).
+//! Every one of these recognitions is by **provenance**
+//! ([`Env::is_theory_symbol`]: admitted by the kernel's theory installer),
+//! never by spelling — the SMT-LIB face leaves these names free, and a
+//! script's own `Nat.add` is EUF. A `Nat`/`WNat`-sorted application under a
+//! binder has a bound that cannot be hoisted; the goal is then flagged
+//! ([`Lowered::bound_skipped`]) and must not yield `sat`. So the **lu-kb type
 //! relation IS a decision input**: the positivity drives LIA (`c:Nat ∧ c<1` is
 //! `unsat`; #338 LANDED), the soundness-monotone lever — coupled to the
 //! sort-collapse (never collapse `Nat`→`Int` without re-asserting positivity).
@@ -75,6 +89,19 @@ pub struct Lowered {
     ///
     /// A caller must assert these alongside its hypotheses.
     pub extra_hyps: Vec<CTerm>,
+    /// Per goal (aligned with [`goals`](Self::goals)): `true` when lowering
+    /// that goal had to SKIP a lower bound it could not state — a
+    /// `Nat`/`WNat`-sorted application (an uninterpreted function's result, a
+    /// selector) under a binder, whose `≥ lo` cannot be hoisted to the top
+    /// level (it would be about a different, free variable there).
+    ///
+    /// Such a goal is lowered over a WEAKER theory than the kernel's: the
+    /// bound is a true constraint that is simply missing. Dropping a
+    /// constraint preserves `unsat` and destroys `sat`, so **a consumer must
+    /// not report `sat` for a query that includes a goal flagged here** (it
+    /// downgrades to `unknown`); `unsat` stands. See
+    /// [`Lowered::bound_skipped_any`].
+    pub bound_skipped: Vec<bool>,
     /// Lowered `:pattern` trigger annotations, keyed by the OUTERMOST lowered
     /// HOL `forall` term (a subterm of some goal — hash-consed, so the
     /// renderer's recursion recognizes it by `==`). Advisory metadata: absent
@@ -123,15 +150,19 @@ pub fn lower_with_triggers(
         out_triggers: RefCell::new(HashMap::new()),
         depth: Cell::new(0),
         steps: Cell::new(0),
+        bound_skipped: Cell::new(false),
     };
     // datatype declarations first (from the admission journal) — if ANY
     // declared inductive is unlowerable (indexed/parametric/Prop-sorted/bad
     // field), the whole query abstains.
     let datatypes = lw.lower_datatypes()?;
     let mut out = Vec::with_capacity(goals.len());
+    let mut bound_skipped = Vec::with_capacity(goals.len());
     for g in goals {
         let mut frames = Vec::new();
+        lw.bound_skipped.set(false);
         let t = lw.lower_term(g, &mut frames)?;
+        bound_skipped.push(lw.bound_skipped.get());
         if t.type_of() != CType::bool_() {
             return Err(LowerError::unlowerable(format!(
                 "a goal did not lower to a Bool formula (got sort `{}`)",
@@ -173,7 +204,18 @@ pub fn lower_with_triggers(
             (fold_bool_lits(&k), LoweredTriggers { arity: v.arity, groups })
         })
         .collect();
-    Ok(Lowered { datatypes, goals: out, extra_hyps, triggers })
+    Ok(Lowered { datatypes, goals: out, extra_hyps, triggers, bound_skipped })
+}
+
+impl Lowered {
+    /// Whether ANY goal of this lowering skipped a lower bound (see
+    /// [`Lowered::bound_skipped`]). A consumer that asserts all of these goals
+    /// together (as hypotheses, or as one query) must not report `sat` when this
+    /// is `true`.
+    #[must_use]
+    pub fn bound_skipped_any(&self) -> bool {
+        self.bound_skipped.iter().any(|b| *b)
+    }
 }
 
 fn term_mentions_const(t: &Term, name: &str) -> bool {
@@ -330,8 +372,12 @@ struct Lowerer<'e> {
     /// Free-constant names already given a positivity hypothesis (dedup).
     seen_refinement_consts: RefCell<HashSet<String>>,
     /// Lowered Nat/WNat-sorted APPLICATIONS already given a positivity
-    /// hypothesis (dedup); see [`Lowerer::note_result_positivity`].
-    seen_refinement_apps: RefCell<HashSet<CTerm>>,
+    /// hypothesis, each with the lower bound it was given (dedup); see
+    /// [`Lowerer::note_result_positivity`]. The bound is part of the key: the
+    /// collapse erases the carrier, so one lowered term can be reached as a
+    /// `WNat` (`≥ 0`) and as a `Nat` (`≥ 1`), and the first reading must not
+    /// swallow the other's bound.
+    seen_refinement_apps: RefCell<HashSet<(CTerm, i128)>>,
     /// The out-of-band kernel trigger map ([`lower_with_triggers`]); empty for
     /// plain [`lower`], in which case the takeover path never activates.
     triggers: &'e TriggerMap,
@@ -371,6 +417,10 @@ struct Lowerer<'e> {
     /// ran past 60 s under a depth cap alone. Counting entries bounds the work
     /// whatever shape it takes.
     steps: Cell<usize>,
+    /// Set when the goal being lowered skipped a lower bound it could not
+    /// state (see [`Lowered::bound_skipped`] and
+    /// [`Lowerer::note_result_positivity`]). Reset per goal.
+    bound_skipped: Cell<bool>,
 }
 
 /// Deepest [`Lowerer::lower_term`] nesting before the query abstains.
@@ -414,6 +464,7 @@ impl Lowerer<'_> {
                 AdmissionStep::Mutual(group) => specs.extend(group.iter()),
                 AdmissionStep::Define { .. }
                 | AdmissionStep::Postulate { .. }
+                | AdmissionStep::TheoryPostulate { .. }
                 | AdmissionStep::MutualDefine(_) => {}
             }
         }
@@ -872,7 +923,7 @@ impl Lowerer<'_> {
                 }
                 // The RESULT sort may be a refinement carrier (`Nat`/`WNat`).
                 if let Some((_, cod)) = peel_pis(&decl.ty, args.len()) {
-                    self.note_result_positivity(&cod, &cur, frames);
+                    self.note_result_positivity(&cod, &cur, frames, Bound::New);
                 }
                 Ok(cur)
             }
@@ -935,7 +986,7 @@ impl Lowerer<'_> {
         // A selector's RESULT may be a refinement carrier: `data P = mk(v: Nat)`
         // gives `v(p) : Nat`, so `v(p) ≥ 1` — a constraint the collapse to `Int`
         // otherwise forgets, and `axiom: v(p) = 0` then looked satisfiable.
-        self.note_result_positivity(fty, &cur, frames);
+        self.note_result_positivity(fty, &cur, frames, Bound::New);
         Ok(Some(cur))
     }
 
@@ -1083,14 +1134,19 @@ impl Lowerer<'_> {
     }
 
     /// Recognise a kernel **arithmetic operator** (the [`theory`](adsmt_ir::theory)
-    /// prelude's `Int.*` / `Real.*` symbols) and lower it to the adsmt-core
+    /// prelude's `Int.*` / `Real.*` symbols, and the closed `Nat.*` / `WNat.*`
+    /// addition and multiplication) and lower it to the adsmt-core
     /// arith-theory operator — the **same const names the native SMT-LIB parser
     /// emits** (`+ - * div mod / < <= > >=`, unary `-` as `(- 0 x)`, `abs`), so
     /// the engine's LIA/LRA solver decides it and the lowered term is *identical*
     /// to the native path (no new soundness surface; the verdict-differential
-    /// must agree on pure arithmetic). `Ok(None)` if `name` is not a mapped arith
-    /// operator → the EUF fallback (sound-but-uninterpreted for `int2real` /
-    /// `pow` / `odd` / `prime` / the `Nat`/`WNat` injections). Numeric literals
+    /// must agree on pure arithmetic). The `Int`-internal injections
+    /// (`nat2int`/`wnat2int`/`nat2wnat`) are erased and `int2real` becomes
+    /// `to_real` (`nat2real`/`wnat2real` are definitions `whnf` has already
+    /// unfolded into it). Only a constant carrying the theory installer's mark
+    /// ([`Env::is_theory_symbol`]) is interpreted. `Ok(None)` if `name` is none
+    /// of these, or not the theory's → the EUF fallback (sound-but-uninterpreted
+    /// for `pow` / `odd` / `prime` and for every user symbol). Numeric literals
     /// need no case here — they already lower as `const_(numeral, Int/Real)` via
     /// [`Self::lower_const`], the native representation.
     fn try_arith(
@@ -1100,22 +1156,29 @@ impl Lowerer<'_> {
         frames: &mut Vec<Frame>,
     ) -> Result<Option<CTerm>, LowerError> {
         use adsmt_ir::theory as th;
+        // PROVENANCE first: only a constant the kernel's theory installer
+        // admitted is interpreted here. The spelling proves nothing — the
+        // SMT-LIB face leaves `Nat`, `nat2int`, `Nat.add`, … free, and a script
+        // may declare them at exactly the prelude's types; those are the
+        // script's uninterpreted functions (EUF).
+        if !self.env.is_theory_symbol(name) {
+            return Ok(None);
+        }
         // Nat/WNat refinement-collapse (§3b): the Int-internal injections
         // `nat2int`/`wnat2int`/`nat2wnat` are the IDENTITY inclusion (their
         // source and target both lower to the `Int` sort), so erase them and
         // lower the argument directly — a `Nat` variable then reaches LinArith
-        // as a bare arith `Var`, not an opaque function application. (The Real
-        // injections `nat2real`/`wnat2real`/`int2real` stay EUF — a genuine
-        // coercion — sound but uninterpreted, as today.)
+        // as a bare arith `Var`, not an opaque function application.
         if matches!(name, th::NAT2INT | th::WNAT2INT | th::NAT2WNAT) {
-            if !matches!(self.env.lookup(name), Some(d) if matches!(d.modality, Modality::Open)) {
-                return Err(unl(format!("`{name}` is not bound as the prelude injection")));
-            }
             self.arity(name, args, 1)?;
             return self.lower_term(&args[0], frames).map(Some);
         }
         let int = || CType::const_("Int", CKind::Type);
         let real = || CType::const_("Real", CKind::Type);
+        // §3b, the Real injection `int2real` is the genuine `Int → Real`
+        // coercion (`to_real`). `nat2real`/`wnat2real` need no case: they are
+        // kernel DEFINITIONS (`λx. int2real (nat2int x)`), so `whnf` has already
+        // unfolded them to this one by the time a head reaches here.
         if name == th::INT2REAL {
             self.arity(name, args, 1)?;
             let arg = self.lower_term(&args[0], frames)?;
@@ -1123,8 +1186,21 @@ impl Lowerer<'_> {
             let app = CTerm::app(CTerm::const_("to_real", ty), arg).map_err(|e| unl(e.to_string()))?;
             return Ok(Some(app));
         }
+        // The closed carrier operators `Nat.add`/`Nat.mul`/`WNat.add`/`WNat.mul`:
+        // `Some(carrier)` when `name` is one of them AND resolves to the
+        // prelude's own postulate; a same-named symbol of any other type is an
+        // ordinary user function (EUF).
+        let closed_carrier = match self.closed_carrier(name) {
+            Ok(c) => c,
+            Err(NotThePreludeOperator) => return Ok(None),
+        };
         // a binary operator → (smtlib op name, element sort, result-is-Bool).
         let binary: Option<(&str, CType, bool)> = match name {
+            // Refinement-collapse (§3d): the carrier's operands are already
+            // `Int`-sorted, so its `+`/`*` IS the `Int` one — `Nat.add x y`
+            // lowers to the very term `Int.add (nat2int x) (nat2int y)` does.
+            th::NAT_ADD | th::WNAT_ADD => Some(("+", int(), false)),
+            th::NAT_MUL | th::WNAT_MUL => Some(("*", int(), false)),
             th::INT_ADD => Some(("+", int(), false)),
             th::INT_SUB => Some(("-", int(), false)),
             th::INT_MUL => Some(("*", int(), false)),
@@ -1148,12 +1224,9 @@ impl Lowerer<'_> {
         if binary.is_none() && !is_unary {
             return Ok(None); // not an arith operator → EUF fallback.
         }
-        // Defensive: a prelude arith name cannot be user-rebound (the kernel
-        // rejects a duplicate postulate), but verify the resolved decl is the
-        // `open` theory symbol rather than trusting the string (DESIGN.md §5.1 P0-4).
-        if !matches!(self.env.lookup(name), Some(d) if matches!(d.modality, Modality::Open)) {
-            return Err(unl(format!("`{name}` is not bound as the arith prelude operator")));
-        }
+        // (The theory-provenance check at the top already established that
+        // `name` resolves to the installer's own `open` constant; DESIGN.md
+        // §5.1 P0-4.)
         // unary: negation → `(- 0 x)`; `abs` → the native `abs` const.
         if matches!(name, th::INT_NEG | th::REAL_NEG) {
             let elem = if name == th::INT_NEG { int() } else { real() };
@@ -1185,7 +1258,58 @@ impl Lowerer<'_> {
         let result = if is_rel { CType::bool_() } else { elem.clone() };
         let op_ty = cfun(elem.clone(), cfun(elem, result)?)?;
         let head = CTerm::const_(op, op_ty);
-        capp(capp(head, a)?, b).map(Some)
+        let out = capp(capp(head, a)?, b)?;
+        // The result of a closed carrier operator is itself a `Nat`/`WNat`
+        // term. Closure is what makes its lower bound TRUE: both operands are
+        // terms of the carrier, and the carrier is closed under `+` and `*`.
+        //
+        // Both a PRODUCT and a SUM assert it (owner decision 2026-12-03,
+        // provisional). For a product it is the nonlinear fact `a ≥ lo ∧ b ≥
+        // lo ⟹ a·b ≥ lo` (`lo` = 1 for `Nat`, 0 for `WNat`) the solver would
+        // otherwise have to find. For a sum the bound follows from the
+        // operands' bounds by linear arithmetic, but the native engine does
+        // not derive it through NESTED sums (`n ≥ 1, m ≥ 1 ⊢ (n + m) + n ≥ 1`
+        // is `unknown` even at plain `Int`), so asserting it keeps 15 `unsat`
+        // answers of the closure differential. The cost is one `sat`: an atom
+        // on a compound sum stops the engine from finding a countermodel
+        // (seed 7731 case 98). A conditional form `a ≥ lo ∧ b ≥ lo ⟹ a+b ≥ lo`
+        // was measured and is strictly worse (12 of the 15, the same loss).
+        if let Some(carrier) = closed_carrier
+            && matches!(name, th::NAT_MUL | th::WNAT_MUL | th::NAT_ADD | th::WNAT_ADD)
+        {
+            self.note_result_positivity(&carrier, &out, frames, Bound::Entailed);
+        }
+        Ok(Some(out))
+    }
+
+    /// Classify `name` against the closed carrier operators
+    /// (`Nat.add`/`Nat.mul`/`WNat.add`/`WNat.mul`).
+    ///
+    /// * `Ok(None)` — not one of the four names;
+    /// * `Ok(Some(carrier))` — the prelude operator over the kernel sort
+    ///   `carrier` (`Nat` or `WNat`);
+    /// * `Err(NotThePreludeOperator)` — the NAME matches, but the symbol it
+    ///   resolves to is not the prelude's.
+    ///
+    /// The last case is reachable: only the lu-kb prelude
+    /// ([`theory::install_arith`](adsmt_ir::theory::install_arith)) reserves
+    /// these names, so under the SMT-LIB prelude `Nat.add` is free for a user
+    /// to declare — at any type, including exactly `Nat → Nat → Nat` over a
+    /// user sort `Nat`. Neither the spelling nor the type tells the two apart;
+    /// PROVENANCE does: the operator and its carrier must both carry the
+    /// theory installer's mark ([`Env::is_theory_symbol`]).
+    fn closed_carrier(&self, name: &str) -> Result<Option<Term>, NotThePreludeOperator> {
+        use adsmt_ir::theory as th;
+        let carrier = match name {
+            th::NAT_ADD | th::NAT_MUL => Term::cnst(th::NAT),
+            th::WNAT_ADD | th::WNAT_MUL => Term::cnst(th::WNAT),
+            _ => return Ok(None),
+        };
+        if self.env.is_theory_symbol(name) && self.refinement_lo(&carrier).is_some() {
+            Ok(Some(carrier))
+        } else {
+            Err(NotThePreludeOperator)
+        }
     }
 
     /// Unary minus → the binary `(- 0 x)` (subtraction from a sort-appropriate
@@ -1284,7 +1408,15 @@ impl Lowerer<'_> {
             for (i, f) in fields.iter().enumerate() {
                 let fsort = self.lower_sort(f)?;
                 let sel = format!("{cname}!sel{i}");
-                sels.push(capp(CTerm::const_(&sel, cfun(major_sort.clone(), fsort)?), major_c.clone())?);
+                let sel_app = capp(CTerm::const_(&sel, cfun(major_sort.clone(), fsort)?), major_c.clone())?;
+                // The minor's field binder IS this selector application, so a
+                // `Nat`/`WNat` field is a `Nat`/`WNat`-sorted term like the one
+                // `try_selector` bounds: hoisted when the scrutinee is closed,
+                // flagged as skipped under a binder. Without it `match p {
+                // mk(n) => n != 0 }` over `mk(v: Nat)` had the countermodel
+                // `n = 0`.
+                self.note_result_positivity(f, &sel_app, frames, Bound::New);
+                sels.push(sel_app);
             }
             // tester by equality:  major = c_j(sel_0(major), …).  Build the
             // constructor's (non-parametric) kernel type `fields → I` to lower.
@@ -1567,13 +1699,13 @@ impl Lowerer<'_> {
         } else {
             return None;
         };
-        // ONLY the theory's built-in `Nat`/`WNat` (a postulated `Open` sort)
-        // collapses — a user `(declare-datatype Nat …)` is `Inductive` and stays
-        // a genuine datatype, never coerced to `Int`.
-        match self.env.lookup(n) {
-            Some(d) if matches!(d.modality, Modality::Open) => Some(lo),
-            _ => None,
-        }
+        // ONLY the theory's built-in `Nat`/`WNat` collapses — by PROVENANCE,
+        // not by spelling or modality. A user `(declare-datatype Nat …)` is
+        // `Inductive`, and a user `(declare-sort Nat 0)` is an `Open` sort of
+        // the very same type as the prelude's; both are the script's own sort,
+        // never coerced to `Int ≥ 1` (that would assert an infinite domain and
+        // a lower bound the script never stated).
+        self.env.is_theory_symbol(n).then_some(lo)
     }
 
     /// The positivity atom `v ≥ lo` for a carrier whose refinement lower bound is
@@ -1601,21 +1733,76 @@ impl Lowerer<'_> {
     /// Both contexts are contradictory in CIC — `v(p)` and `f(y)` are `Nat`, so
     /// neither can be `0` — and each came back a fabricated countermodel.
     ///
-    /// Only CLOSED results are hoisted. `extra_hyps` is asserted at top level,
-    /// so a term mentioning a binder's `Var` would be a different, implicitly
-    /// universally quantified variable there; under a binder the query keeps
-    /// its (sound) abstain instead.
-    fn note_result_positivity(&self, result_sort: &Term, lowered: &CTerm, frames: &[Frame]) {
-        if !frames.is_empty() {
-            return;
-        }
+    /// Only CLOSED results are hoisted — terms that mention no binder's
+    /// variable ([`Self::mentions_a_binder`]), wherever they sit. `extra_hyps` is
+    /// asserted at top level, so a term mentioning a binder's `Var` would be a
+    /// different, implicitly universally quantified variable there. For such a
+    /// term an opaque result's bound ([`Bound::New`]) is SKIPPED and the goal
+    /// is flagged ([`Lowered::bound_skipped`]): its lowering is weaker than the
+    /// kernel's, so a consumer may keep its `unsat` but must not report its
+    /// `sat`. (This doc used to promise "the query keeps its (sound) abstain";
+    /// it did not — `fn f(x: Int): Nat` / `goal: forall y: Int. f(y) != 0`
+    /// came back `sat`.)
+    ///
+    /// Closed sums and products (`Nat.add`/`Nat.mul`/`WNat.add`/`WNat.mul`,
+    /// see [`Self::try_arith`]) come through here too ([`Bound::Entailed`]):
+    /// `n * m` for two `Nat` constants is a `Nat`, and `n * m ≥ 1` is asserted
+    /// with it. Under a binder that bound is skipped WITHOUT flagging: it is a
+    /// consequence of the operands' own bounds (guards, hoisted hypotheses, or
+    /// themselves flagged), so nothing true goes missing — only a shortcut.
+    fn note_result_positivity(
+        &self,
+        result_sort: &Term,
+        lowered: &CTerm,
+        frames: &[Frame],
+        kind: Bound,
+    ) {
         let Some(lo) = self.refinement_lo(result_sort) else { return };
-        if !self.seen_refinement_apps.borrow_mut().insert(lowered.clone()) {
+        if Self::mentions_a_binder(lowered, frames) {
+            // Not hoistable. An opaque application's bound is NEW information
+            // (nothing else states `f(y) ≥ 1`), so the goal is now lowered over
+            // a weaker theory and must not yield `sat`. A closed product's
+            // bound is ENTAILED by its operands' own (which are in scope as
+            // guards or flagged themselves), so skipping it loses no
+            // constraint — only the nonlinear shortcut.
+            if kind == Bound::New {
+                self.bound_skipped.set(true);
+            }
             return;
         }
-        if let Ok(hyp) = self.positivity(lo, lowered.clone()) {
-            self.extra_hyps.borrow_mut().push(hyp);
+        // Keyed on the bound as well as the term. `WNat.mul (nat2wnat a)
+        // (nat2wnat b)` and `Nat.mul a b` lower to the one term `(* a b)`; keyed
+        // on the term alone, whichever reading came first decided the only
+        // bound recorded, and a `WNat` reading first dropped `Nat`'s `≥ 1`.
+        if !self.seen_refinement_apps.borrow_mut().insert((lowered.clone(), lo)) {
+            return;
         }
+        match self.positivity(lo, lowered.clone()) {
+            Ok(hyp) => self.extra_hyps.borrow_mut().push(hyp),
+            Err(_) if kind == Bound::New => self.bound_skipped.set(true),
+            Err(_) => {}
+        }
+    }
+
+    /// Whether the lowered term `t` depends on a binder in `frames`: it
+    /// mentions a binder's fresh `Var` (a quantifier / Π frame's value). A
+    /// `match` field frame's value is a selector of its scrutinee, so a term
+    /// built from it mentions whatever binder the scrutinee mentions — and is
+    /// closed when the scrutinee is. A term that depends on no binder is a
+    /// CLOSED term even when it sits under one, and its bound is a top-level
+    /// fact like any other.
+    fn mentions_a_binder(t: &CTerm, frames: &[Frame]) -> bool {
+        if frames.is_empty() {
+            return false;
+        }
+        let binders: Vec<_> = frames
+            .iter()
+            .filter_map(|f| match f.value.kind() {
+                CTermInner::Var(v) => Some(v.clone()),
+                _ => None,
+            })
+            .collect();
+        t.free_vars().iter().any(|v| binders.iter().any(|b| **b == **v))
     }
 
     fn positivity(&self, lo: i128, v: CTerm) -> Result<CTerm, LowerError> {
@@ -1640,12 +1827,21 @@ impl Lowerer<'_> {
                 // predicate emitted at binders / free constants); the injections
                 // into Int become the identity. Soundness is coupled to that
                 // positivity — never collapse the sort without it. Guard on
-                // `Open` modality: ONLY the theory's built-in Nat/WNat collapses,
-                // never a user `(declare-datatype Nat …)` (which is `Inductive`).
-                if (name == th::NAT || name == th::WNAT)
-                    && matches!(decl.modality, Modality::Open)
-                {
+                // PROVENANCE: ONLY the theory's built-in Nat/WNat collapses,
+                // never a user `(declare-datatype Nat …)` nor a user
+                // `(declare-sort Nat 0)` (see [`Self::refinement_lo`]).
+                if (name == th::NAT || name == th::WNAT) && self.env.is_theory_symbol(name) {
                     return Ok(CType::const_(th::INT, CKind::Type));
+                }
+                // The target sorts `Int`/`Real` ARE the engine's arithmetic
+                // sorts (it reads them by name), so a constant spelled `Int`
+                // that the theory installer did not admit has no faithful
+                // image: abstain rather than hand the engine an arithmetic
+                // sort for an uninterpreted one.
+                if (name == th::INT || name == th::REAL) && !self.env.is_theory_symbol(name) {
+                    return Err(unl(format!(
+                        "sort `{name}` is not the theory's `{name}` (no prelude provenance)"
+                    )));
                 }
                 match &decl.modality {
                     // a declared sort `S : Type(0)`, or a datatype type former
@@ -1670,6 +1866,20 @@ impl Lowerer<'_> {
             _ => Err(unl("unsupported sort shape")),
         }
     }
+}
+
+/// [`Lowerer::closed_carrier`]: the name is a closed carrier operator's, but
+/// the symbol it resolves to is not the prelude's.
+struct NotThePreludeOperator;
+
+/// What a result bound handed to [`Lowerer::note_result_positivity`] is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    /// The bound of an opaque `Nat`/`WNat`-sorted application (an
+    /// uninterpreted function's result, a selector): nothing else states it.
+    New,
+    /// The bound of a closed product: it follows from the operands' bounds.
+    Entailed,
 }
 
 /// Does de Bruijn `Bound(idx)` (relative to the top of `t`) occur in `t`? Used

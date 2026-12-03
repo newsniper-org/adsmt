@@ -1,7 +1,8 @@
 # Nat / WNat refinement-collapse: `Nat = {x:Int | x ≥ 1}`, `WNat = {x:Int | x ≥ 0}`
 
-Status: **design + pre-verification** (implementation gated on the pre-verified
-relativization lemma). Realises task #338 (wire lukb type-relation positivity
+Status: 3a–3c **LANDED** (`f38d1b3`, see §7); 3d, the provenance-based
+recognition of §4 and the definitional `nat2real`/`wnat2real` of 3b are
+implemented in the working tree and **not committed** (2026-11-12). Realises task #338 (wire lukb type-relation positivity
 into the solving path) as the integer-carrier case of the `*Like` family's
 `Reduces` spine (see `docs/design` siblings and the `numberlike-family-design`
 memory).
@@ -54,9 +55,12 @@ Three coupled rewrites, applied during lowering:
 ### 3b. Injections → identity
 - `nat2int`, `wnat2int`, `nat2wnat` → **erase** (lower `inj(t)` to `lower(t)`):
   under the collapse both source and target are the `Int` sort.
-- `nat2real`, `wnat2real` → `int2real` (the Nat/WNat part erases to `Int`, then
-  the genuine `Int → Real` coercion remains).
-- `int2real` → unchanged (a real coercion, NOT identity).
+- `nat2real`, `wnat2real` need no rule: they are kernel **definitions**
+  (`nat2real := λx:Nat. int2real (nat2int x)`, `wnat2real` through `wnat2int`;
+  `theory::install_arith`), which `whnf` unfolds before the lowering sees them.
+  What reaches the lowering is `int2real` over an erased injection. (Working
+  tree; in the committed tree they are postulates read by a `try_arith` row.)
+- `int2real` → `to_real` (a real coercion, NOT identity).
 
 ### 3c. Positivity as a quantifier guard (the soundness crux)
 For the carrier predicate `dom_S(x)` (`dom_Nat(x) ≡ x ≥ 1`, `dom_WNat(x) ≡ x ≥ 0`):
@@ -72,6 +76,63 @@ the asserted formula / asserted as its own fact).
 
 The `⟹` (for `∀`) vs `∧` (for `∃`) polarity is standard quantifier
 relativization and is the single most soundness-critical detail.
+
+### 3d. The carriers' closed operators (2026-11-12, implemented, not committed)
+**Status.** Implemented in the working tree on top of `8cc91a20`, not
+committed: it builds, the scoped suites pass, and the §6 differential has run
+against it with no wrong verdict. The committed lowering has no
+`S.add`/`S.mul` rows. See `LUKB_SUCCESSOR_SURFACE.md` §13.
+
+`Nat` and `WNat` are closed under addition and multiplication, and the kernel
+prelude gives each its own operators `S.add`, `S.mul : S → S → S`
+(`Nat.add`/`Nat.mul`/`WNat.add`/`WNat.mul`). Under the collapse their operands
+are already `Int`-sorted, so
+
+```
+⟦S.add a b⟧ = ⟦a⟧ + ⟦b⟧        ⟦S.mul a b⟧ = ⟦a⟧ · ⟦b⟧
+```
+
+with the same `+`/`*` that `Int.add`/`Int.mul` lower to:
+`⟦Nat.add x y⟧` and `⟦Int.add (nat2int x) (nat2int y)⟧` are one term.
+
+The result is a term of sort `S`. Closure makes `dom_S` of it true:
+`dom_S(a) ∧ dom_S(b) ⟹ dom_S(a ∘ b)` for `∘ ∈ {+, ·}` and both carriers. A
+closed `S.mul a b` or `S.add a b` contributes `dom_S(⟦a ∘ b⟧)` as a top-level
+hypothesis. For `·` the bound is a nonlinear consequence of the operands'
+bounds the solver would otherwise have to find. For `+` it is linear, but the
+native engine does not derive it through nested sums, so it is asserted too
+(owner decision 2026-12-03, provisional; it reverses the 2026-11-12 decision
+to assert nothing for a sum). `LUKB_SUCCESSOR_SURFACE.md` §13 gives the
+measured numbers for both choices and for a conditional form.
+
+Under a binder a product that mentions a bound variable is not hoisted (it is
+not closed) and needs nothing: the binder guards of 3c are in scope and entail
+its bound. An opaque `S`-valued application (function result, selector,
+`match` field) that mentions a bound variable is different: nothing else
+states its bound, so skipping it lowers the goal over a weaker theory. The
+lowering flags such a goal (`Lowered::bound_skipped`), and the consumers
+(`adsmtc`'s driver, `lukb_solve`, `lower_solve`) report its `sat` as
+`unknown`; `unsat` stands. A term under a binder that mentions none of the
+binder's variables is closed and is hoisted like one at top level.
+
+**Trust.** The product's hypothesis is true, but the lowering *asserts* it; nothing
+derives it. It reaches the solver, and the certificate, as one more assumption,
+not marked apart from a hypothesis the program wrote. A goal that is the bound
+itself (`n * m ≥ 1` for two `Nat` constants) is discharged by that assumption
+alone, so a successful recheck of its certificate says the refutation follows
+from the assumptions and says nothing about closure. This is the trust class
+the positivity of constants and of closed applications (3c) is already in. It
+is an instance of the definition-versus-axiom question: a refinement is a
+hidden axiom unless the certificate names it as lowering-asserted. Naming it
+needs a provenance field on certificate assumptions, which does not exist yet.
+
+The dedup of hoisted bounds is keyed on the pair (lowered term, bound). The
+collapse erases the carrier, so `WNat.mul (nat2wnat a) (nat2wnat b)` and
+`Nat.mul a b` are one lowered term `a · b` with two bounds, `≥ 0` and `≥ 1`,
+and both are stated.
+
+There is no `S.sub` and no `S.neg`: neither carrier is closed under them, and
+the face takes a difference at `Int`.
 
 ## 4. Soundness
 
@@ -115,11 +176,60 @@ through congruence; now they are literally equal as `Int` terms). This is the
 but it is **not trivially monotone**, so it requires the z3-differential before
 any new `unsat` is trusted (per `lukb-type-relation-utilization`).
 
+### Recognition by provenance (was: the recognition-by-name caveat)
+Until 2026-11-12 the lowering told the prelude's symbols from a user's by
+spelling (name, `open` modality and, for 3d, the exact prelude type). Only
+`theory::install_arith` (the lu-kb face) reserves `Nat`, `WNat`, the
+injections and the closed operators; the SMT-LIB face (`install_int_real`)
+leaves them free, and a script could declare each at the prelude's own type
+and have it read as the prelude's:
+
+```
+(declare-sort Nat 0) (declare-const a Nat)
+(assert (forall ((x Nat)) (= x a)))                      ; sat: a one-element sort
+(declare-fun nat2int (Int) Int)
+(assert (not (= (nat2int 5) 5)))                         ; sat: nat2int is free
+(declare-sort Nat 0) (declare-fun Nat.add (Nat Nat) Nat)
+(declare-const a Nat) (declare-const b Nat)
+(assert (not (= (Nat.add a b) (Nat.add b a))))           ; sat: Nat.add is free
+```
+
+Each was a **false unsat** by the code, and executing it confirmed that: of 44
+generated SMT-LIB scripts that declare prelude spellings (one per prelude
+symbol, the whole family together, and the `(Int Int) Int` shapes;
+`adsmt-ir-lower/tests/prelude_provenance.rs`), 29 came back `unsat` where z3
+says `sat`.
+
+Recognition is now keyed on **provenance** (working tree, not committed):
+
+- the kernel's theory admitter marks every symbol a theory installer admits
+  (`Env::is_theory_symbol`), refusing any (name, type) pair outside
+  `theory::signature`; a raw redeclaration of the name clears the mark;
+- the AOT bank journal carries the mark (`AdmissionStep::TheoryPostulate`,
+  bank `FORMAT_VERSION` 3; an older bank is rejected and the program is
+  elaborated in full);
+- every lowering rule that gives a symbol meaning checks the mark: all of
+  `try_arith` (the injections, `int2real`, `Int.*`, `Real.*`, the closed
+  operators), `refinement_lo` and `lower_sort` (a `Nat`/`WNat` without the
+  mark is an ordinary sort, not collapsed; an `Int`/`Real` without it makes
+  the query abstain);
+- the kernel's ground integer folds in `whnf` (`Int.lt`/`Int.le`/`Int.gt`/
+  `Int.ge`/`Int.add`/`Int.sub`/`Int.neg` on two literals, and `=` at `Int`)
+  are gated the same way (`adsmt-ir/tests/fold_provenance.rs`).
+
+After the change the 44 scripts give 35 `sat`, 9 `unknown`, 0 `unsat`.
+Not covered by the mark: the connectives `not`/`and`/`or`/`=`/`exists`/
+`forall`/`ite`, which the faces install and refuse to redeclare, and numerals,
+which are read from their spelling at the sort `check_numeral_sort` admits.
+
 ## 5. Implementation touch-points (`adsmt-ir-lower`)
 
 1. `lower_sort` — map `theory::NAT` / `theory::WNAT` to the `Int` `CType`.
 2. The injection arm — recognise `NAT2INT`/`WNAT2INT`/`NAT2WNAT` as identity
-   (lower the argument, drop the head); `NAT2REAL`/`WNAT2REAL` → `int2real`.
+   (lower the argument, drop the head) and `INT2REAL` as the engine's
+   `to_real`. `NAT2REAL`/`WNAT2REAL` have no arm: in the working tree they are
+   kernel definitions that `whnf` unfolds to `int2real` over an injection
+   before lowering (3b). Every arm requires the theory mark (§4).
 3. Quantifier lowering — when a bound variable's sort is `Nat`/`WNat`, wrap the
    body with `dom_S ⟹ ·` (∀) or `dom_S ∧ ·` (∃) over the now-`Int` binder.
 4. Free-variable hypotheses — collect erased `Nat`/`WNat` free variables and emit
@@ -128,8 +238,12 @@ any new `unsat` is trusted (per `lukb-type-relation-utilization`).
    `Reduces` instance data (`encode = id`, `domain = dom_S`) so the type-relation
    layer and the lowering agree (one source of truth).
 
-The kernel `adsmt-ir/src/theory.rs` postulates are unchanged — `Nat`/`WNat`/the
-injections still exist as kernel constants; only their *lowering* changes.
+The kernel `adsmt-ir/src/theory.rs` keeps `Nat`/`WNat`/the injections as kernel
+constants; mostly only their *lowering* changes. The working tree (not
+committed) changes the prelude in three ways: four new postulates, the closed
+operators `Nat.add`/`Nat.mul`/`WNat.add`/`WNat.mul`, with their `try_arith`
+rows; `nat2real`/`wnat2real` turned from postulates into definitions; and the
+theory mark on every postulate (§4).
 
 ## 6. Validation plan
 
@@ -143,6 +257,31 @@ formulas over `Nat`/`WNat`/`Int` variables (with `≤`/`<`/`=`/`≠`/`+`/`-`, an
 and compare. The dangerous direction is `lu sat / z3 unsat` (false-sat from a
 dropped or mis-polarised guard). Mirror the two-variable LIA differential that
 caught #340/#341.
+
+**The 3d differential** is `adsmt-lukb-driver/nat_closed_differential.py`. It
+generates lu-kb programs over `Nat`/`WNat`/`Int`/`Real` (the four operators,
+unary minus, `/` by a Real literal, comparisons, `=`/`!=`, `if`, `abs`/`div`/
+`mod`, declared and defined functions with `Nat`/`WNat`/`Int` parameters,
+`forall`/`exists`, and goals about the lower bound of a closed sum or product),
+writes each one out in the explicit `Int + dom` encoding, and compares
+`adsmtc` (native engine, fed on stdin) with z3 **and** cvc5. It also holds a
+table of programs that need a downward injection and must be refused, and
+with `--baseline BIN` it diffs verdicts against another `adsmtc`. It writes
+nothing to disk. The generator types its programs by the rules of
+`LUKB_SUCCESSOR_SURFACE.md` §13 on its own, so a program `adsmtc` cannot
+elaborate is reported as a disagreement about the typing rule.
+
+Status 2026-11-12, `adsmtc` built from the working tree over `8cc91a20` (not
+committed), 400 cases per seed, with an earlier build of the same working tree
+as `--baseline`:
+
+| seed | z3/cvc5 unsat | z3/cvc5 sat | undecided | adsmtc unsat | adsmtc sat | adsmtc unknown | WRONG | DOWNWARD | REF-SPLIT | must-reject refused | DIFF vs baseline |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `7731` | 118 | 243 | 39 | 48 | 18 | 334 | 0 | 0 | 0 | 17/17 | 0 |
+| `20261112` | 115 | 241 | 44 | 49 | 26 | 325 | 0 | 0 | 0 | 17/17 | 0 |
+
+No wrong verdict and no accepted downward injection. Most cases stay
+`unknown`: `adsmtc` decides 66 and 75 of the 400.
 
 ## 7. Phasing
 
@@ -170,11 +309,13 @@ caught #340/#341.
    into the assumption set. (verus-fork P0, `A-nat-nonneg.lukb`.)
 4. Wire the `Reduces` instance data into `adsmt-class` (one source of truth) —
    **pending.**
-5. The end-to-end kernel-term→render→z3 differential (§6) — **pending**, gated on
-   the lower→solve wiring (#325; no live consumer yet). The current gate is the
-   pre-verified lemma + the shape-match tests + the output being in the
-   already-differentialed `Int` fragment.
+5. The end-to-end differential (§6) — the lower→solve wiring exists (the
+   `adsmtc` driver), and `nat_closed_differential.py` runs lu-kb programs
+   through it against z3 and cvc5; §6 has the measured run (working tree,
+   not committed).
 
-Once the lower→solve path is exercised: the `EngineLawProver` order laws over
-`Nat`/`WNat` become provable (their `le` no longer routes through an opaque
-`nat2int`), and the broad Nat/WNat-positivity proof class is decidable.
+On the lower→solve path the Nat/WNat-positivity proof class is decided
+(`const n: Nat / goal: n + m >= 2` with `m: Nat` is `unsat`). The
+`EngineLawProver` order laws over `Nat`/`WNat` are still not provable: that
+prover builds `adsmt-core` terms directly, not through this lowering, and
+keeps `nat2int` uninterpreted there (`adsmt-engine/src/class_laws.rs`).

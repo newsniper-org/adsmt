@@ -35,6 +35,10 @@ fn solve(src: &str) -> &'static str {
     let Ok(lowered) = lower(&e.env, &e.goals) else {
         return "unknown"; // Unlowerable subterm ⇒ whole-query abstain
     };
+    // A goal lowered with a skipped lower bound (a `Nat`/`WNat` application
+    // under a binder) is over a WEAKER theory: its `unsat` stands, its `sat`
+    // does not (see `Lowered::bound_skipped`).
+    let sat_unreliable = lowered.bound_skipped_any();
     let mut s = Solver::new();
     for d in lowered.datatypes {
         if !s.declare_datatype(d) {
@@ -48,6 +52,7 @@ fn solve(src: &str) -> &'static str {
         s.assert(g);
     }
     match s.check_sat() {
+        SatResult::Sat { .. } if sat_unreliable => "unknown",
         SatResult::Sat { .. } => "sat",
         SatResult::Unsat { .. } => "unsat",
         _ => "unknown",
