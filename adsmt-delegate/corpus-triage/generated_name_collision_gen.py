@@ -120,21 +120,18 @@ def smt_cases(S):
 
 
 def templates(tag, s):
-    out = []
-    if True:
-        out += [
-            (f"{tag}_binder", f"(declare-const {s} Int)\n(assert (not (forall ((y Int)) (>= y {s}))))\n(check-sat)\n"),
-            (f"{tag}_skolem", f"(declare-const {s} Int)\n(assert (exists ((x Int)) (> x {s})))\n(check-sat)\n"),
-            (f"{tag}_numeral", f"(declare-const {s} Int)\n(assert (not (= {s} 5)))\n(check-sat)\n"),
-            (f"{tag}_uf", f"(declare-fun {s} (Int) Int)\n(assert (not (= ({s} 1) 1)))\n(check-sat)\n"),
-            (f"{tag}_sel", "(declare-datatype D ((C (fld Int))))\n"
-                           f"(declare-fun {s} (D) Int)\n(assert (not (= ({s} (C 5)) 5)))\n(check-sat)\n"),
-            (f"{tag}_ite", "(declare-fun f (Int) Int)\n"
-                           f"(declare-const {s} Int)\n(assert (= {s} 3))\n(assert (> (f {s}) (f 3)))\n(check-sat)\n"),
-            (f"{tag}_scope", f"(declare-const {s} Int)\n(push 1)\n(assert (= {s} 1))\n(check-sat)\n"
-                             f"(pop 1)\n(assert (= {s} 2))\n(check-sat)\n"),
-        ]
-    return out
+    return [
+        (f"{tag}_binder", f"(declare-const {s} Int)\n(assert (not (forall ((y Int)) (>= y {s}))))\n(check-sat)\n"),
+        (f"{tag}_skolem", f"(declare-const {s} Int)\n(assert (exists ((x Int)) (> x {s})))\n(check-sat)\n"),
+        (f"{tag}_numeral", f"(declare-const {s} Int)\n(assert (not (= {s} 5)))\n(check-sat)\n"),
+        (f"{tag}_uf", f"(declare-fun {s} (Int) Int)\n(assert (not (= ({s} 1) 1)))\n(check-sat)\n"),
+        (f"{tag}_sel", "(declare-datatype D ((C (fld Int))))\n"
+                       f"(declare-fun {s} (D) Int)\n(assert (not (= ({s} (C 5)) 5)))\n(check-sat)\n"),
+        (f"{tag}_ite", "(declare-fun f (Int) Int)\n"
+                       f"(declare-const {s} Int)\n(assert (= {s} 3))\n(assert (> (f {s}) (f 3)))\n(check-sat)\n"),
+        (f"{tag}_scope", f"(declare-const {s} Int)\n(push 1)\n(assert (= {s} 1))\n(check-sat)\n"
+                         f"(pop 1)\n(assert (= {s} 2))\n(check-sat)\n"),
+    ]
 
 
 def gen(outdir):

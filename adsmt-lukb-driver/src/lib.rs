@@ -122,7 +122,7 @@ fn solve_collecting(
         (a, b) => {
             let (a, b) = (a.err().map(|e| e.to_string()), b.err().map(|e| e.to_string()));
             for e in a.iter().chain(b.iter()) {
-                eprintln!("lu-kb: cannot lower to the solver: {e}");
+                eprintln!("lu-kb: cannot lower to the solver: {}", adsmt_names::unescape_in_text(e));
             }
             if std::env::var_os("ADSMT_LUKB_DEBUG").is_some() {
                 eprintln!("[lukb-dbg] lower failed: hyps={a:?} goals={b:?}");
@@ -168,7 +168,7 @@ fn solve_collecting(
         // the PROGRAM, not a limit of the engine, and a bare `unknown` would
         // read as "could not decide" when the answer is "this module says
         // something false".
-        eprintln!("lu-kb: {bad}");
+        eprintln!("lu-kb: {}", adsmt_names::unescape_in_text(&bad));
         return SolveOutcome {
             verdict: UnifiedVerdict::smt(Confidence::Unknown),
             certificates: Vec::new(),

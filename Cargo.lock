@@ -347,6 +347,7 @@ dependencies = [
  "adsmt-engine",
  "adsmt-ir-lower",
  "adsmt-ir-lukb",
+ "adsmt-names",
  "adsmt-theory",
 ]
 

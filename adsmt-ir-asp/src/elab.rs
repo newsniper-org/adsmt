@@ -1009,8 +1009,9 @@ impl Elaborator {
     fn declare_int_lit(&mut self, n: i64) {
         let name = n.to_string();
         if self.env.lookup(&name).is_none() {
-            // an `open` Int constant; safe (postulate of a fresh name).
-            let _ = postulate(&mut self.env, &name, Term::cnst(INT));
+            // an `open` Int constant minted as a LITERAL (`Env::is_literal`):
+            // a number by provenance, like every other face's numerals.
+            let _ = adsmt_ir::theory::int_literal(&mut self.env, &name);
             let dom = self.domains.entry(INT.to_string()).or_default();
             if !dom.contains(&name) {
                 dom.push(name);
