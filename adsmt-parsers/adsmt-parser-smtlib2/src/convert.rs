@@ -100,7 +100,7 @@ impl SymbolTable {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConvertError {
-    #[error("unknown symbol `{0}` — declare it before use")]
+    #[error("unknown symbol `{}` — declare it before use", adsmt_names::unescape(.0))]
     UnknownSymbol(String),
     #[error("unknown operator `{0}`")]
     UnknownOperator(String),

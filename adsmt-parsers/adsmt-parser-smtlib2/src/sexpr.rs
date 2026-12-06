@@ -217,12 +217,31 @@ pub fn lex_sexpr_positioned(input: &str) -> Result<Vec<(Token, usize)>, ParseErr
                 }
                 tokens.push((Token::Numeric(input[start..i].to_string()), tok_start));
             }
+            // SMT-LIB `|quoted symbol|`: any characters but `|` and `\`.
+            '|' => {
+                let start = i + 1;
+                let Some(len) = input[start..].find('|') else {
+                    return Err(ParseError::UnexpectedChar { ch: '|', at: tok_start });
+                };
+                let body = &input[start..start + len];
+                if body.contains('\\') {
+                    return Err(ParseError::UnexpectedChar { ch: '\\', at: tok_start });
+                }
+                i = start + len + 1;
+                tokens.push((Token::Symbol(adsmt_names::escape_owned(body)), tok_start));
+            }
             c if is_symbol_start(c) => {
                 let start = i;
                 while i < bytes.len() && is_symbol_char(bytes[i] as char) {
                     i += 1;
                 }
-                tokens.push((Token::Symbol(input[start..i].to_string()), tok_start));
+                // Symbols are escaped here, once (`adsmt_names::escape`): a
+                // user symbol that starts with `!` (legal in a simple symbol)
+                // can then never be a name the engine generates (`!sk.…`,
+                // `!if.N`, …). The bare `!` is the annotation operator.
+                let sym = &input[start..i];
+                let sym = if sym == "!" { sym.to_string() } else { adsmt_names::escape_owned(sym) };
+                tokens.push((Token::Symbol(sym), tok_start));
             }
             _ => return Err(ParseError::UnexpectedChar { ch: c, at: i }),
         }
@@ -331,7 +350,10 @@ fn parse_one(tokens: &[Token], idx: &mut usize) -> Result<SExpr, ParseError> {
 impl fmt::Display for SExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SExpr::Symbol(s) => write!(f, "{s}"),
+            // the inverse of the lexer's escape: the user's spelling, `|…|`-
+            // quoted when it is not a simple symbol, so a printed command
+            // re-lexes to the same symbols.
+            SExpr::Symbol(s) => write!(f, "{}", adsmt_names::smtlib_user_symbol(s)),
             SExpr::Keyword(s) => write!(f, ":{s}"),
             SExpr::Numeric(n) => write!(f, "{n}"),
             SExpr::String(s) => write!(f, "\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
@@ -359,6 +381,7 @@ mod tests {
         assert_eq!(t[1], Token::Symbol("declare-const".into()));
         assert_eq!(t[2], Token::Symbol("x".into()));
         assert_eq!(t[3], Token::Symbol("Int".into()));
+
         assert_eq!(t[4], Token::RParen);
     }
 
@@ -477,5 +500,18 @@ mod tests {
         // First form starts at byte 0; second at byte 4.
         assert_eq!(forms[0].1, 0);
         assert_eq!(forms[1].1, 4);
+    }
+
+    #[test]
+    fn symbols_are_escaped_and_print_back() {
+        let t = lex_sexpr("(|5| !x ! |a b| @sk_x_0 |!sk.x.0|)").unwrap();
+        let syms: Vec<_> = t
+            .iter()
+            .filter_map(|t| if let Token::Symbol(s) = t { Some(s.as_str()) } else { None })
+            .collect();
+        assert_eq!(syms, ["!!5", "!!!x", "!", "a b", "@sk_x_0", "!!!sk.x.0"]);
+        let e = parse_sexpr("(|5| !x ! |a b| @sk_x_0 |!sk.x.0|)").unwrap();
+        assert_eq!(e.to_string(), "(|5| !x ! |a b| @sk_x_0 !sk.x.0)");
+        assert_eq!(parse_sexpr(&e.to_string()).unwrap(), e);
     }
 }

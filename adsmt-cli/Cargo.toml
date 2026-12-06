@@ -10,6 +10,7 @@ name = "lu-smt"
 path = "src/main.rs"
 
 [dependencies]
+adsmt-names.workspace = true
 adsmt-core.workspace = true
 adsmt-cert.workspace = true
 adsmt-engine.workspace = true

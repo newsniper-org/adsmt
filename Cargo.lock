@@ -75,6 +75,7 @@ dependencies = [
  "adsmt-engine",
  "adsmt-jit",
  "adsmt-lints",
+ "adsmt-names",
  "adsmt-parser-smtlib2",
  "adsmt-stalmarck",
  "adsmt-theory",
