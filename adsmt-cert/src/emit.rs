@@ -20,6 +20,13 @@ pub fn emit_certificate(cert: &Certificate) -> String {
     for step in &cert.steps {
         out.push_str("  ");
         emit_step(step, &mut out);
+        // A premise the lowering asserted (`Certificate::conventions`) is
+        // annotated inside its step, after `:loc`; an unmarked step prints
+        // exactly as before.
+        if cert.is_convention(step.id) {
+            out.pop();
+            out.push_str(" :convention)");
+        }
         out.push('\n');
     }
     writeln!(out, "  (conclude {}))", id_token(cert.conclusion)).unwrap();

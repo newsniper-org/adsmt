@@ -37,8 +37,11 @@
 //! ([`Env::is_theory_symbol`]: admitted by the kernel's theory installer),
 //! never by spelling — the SMT-LIB face leaves these names free, and a
 //! script's own `Nat.add` is EUF. A `Nat`/`WNat`-sorted application under a
-//! binder has a bound that cannot be hoisted; the goal is then flagged
-//! ([`Lowered::bound_skipped`]) and must not yield `sat`. So the **lu-kb type
+//! binder has a bound that cannot be hoisted; it is stated for the head symbol
+//! instead, once, as a quantified **range axiom** ([`Lowered::range_axioms`]:
+//! `∀d. sel(d) ≥ 1`, `∀x̄. guards ⇒ f(x̄) ≥ 1`), and only when no such axiom
+//! can be built is the goal flagged ([`Lowered::bound_skipped`]) so that it
+//! must not yield `sat`. So the **lu-kb type
 //! relation IS a decision input**: the positivity drives LIA (`c:Nat ∧ c<1` is
 //! `unsat`; #338 LANDED), the soundness-monotone lever — coupled to the
 //! sort-collapse (never collapse `Nat`→`Int` without re-asserting positivity).
@@ -89,11 +92,35 @@ pub struct Lowered {
     ///
     /// A caller must assert these alongside its hypotheses.
     pub extra_hyps: Vec<CTerm>,
+    /// **Range axioms**, one per symbol: the carrier bound of a
+    /// `Nat`/`WNat`-valued selector or uninterpreted function whose result
+    /// appeared under a binder, stated once for the SYMBOL instead of for the
+    /// (unhoistable) application:
+    ///
+    /// ```text
+    /// selector  sel : D → Nat                ∀d. sel(d) ≥ 1
+    /// function  f : τ₁ → … → τₙ → Nat        ∀x̄. (⋀ xᵢ ≥ loᵢ for each Nat/WNat τᵢ) ⇒ f(x̄) ≥ 1
+    /// ```
+    ///
+    /// Each is exactly the kernel's typing of the symbol: a kernel selector is
+    /// a total opaque postulate `D → Nat` (unguarded), and `f`'s result is a
+    /// `Nat` at every argument of its domain (guarded by the domain's own
+    /// refinement). Like [`extra_hyps`](Self::extra_hyps) these are facts to
+    /// ASSUME, never goals; they are kept apart from `extra_hyps` because they
+    /// are quantified (one per symbol, not one per term) and carry their own
+    /// generated binder names — a caller lowering hypotheses and goals
+    /// separately gets alpha-equivalent copies from both calls and should
+    /// dedupe them (`alpha_eq`).
+    ///
+    /// A caller must assert these alongside its hypotheses.
+    pub range_axioms: Vec<CTerm>,
     /// Per goal (aligned with [`goals`](Self::goals)): `true` when lowering
     /// that goal had to SKIP a lower bound it could not state — a
-    /// `Nat`/`WNat`-sorted application (an uninterpreted function's result, a
-    /// selector) under a binder, whose `≥ lo` cannot be hoisted to the top
-    /// level (it would be about a different, free variable there).
+    /// `Nat`/`WNat`-sorted application under a binder, whose `≥ lo` cannot be
+    /// hoisted to the top level (it would be about a different, free variable
+    /// there) and for whose head no [range axiom](Self::range_axioms) could be
+    /// built (the head is not a declared first-order symbol, or a sort did
+    /// not lower). With the range axioms this is rare.
     ///
     /// Such a goal is lowered over a WEAKER theory than the kernel's: the
     /// bound is a true constraint that is simply missing. Dropping a
@@ -169,6 +196,8 @@ pub fn lower_with_triggers_from(
         depth: Cell::new(0),
         steps: Cell::new(0),
         bound_skipped: Cell::new(false),
+        range_axioms: RefCell::new(Vec::new()),
+        seen_range_heads: RefCell::new(HashSet::new()),
     };
     // datatype declarations first (from the admission journal) — if ANY
     // declared inductive is unlowerable (indexed/parametric/Prop-sorted/bad
@@ -222,8 +251,17 @@ pub fn lower_with_triggers_from(
             (fold_bool_lits(&k), LoweredTriggers { arity: v.arity, groups })
         })
         .collect();
+    let range_axioms: Vec<CTerm> = lw.range_axioms.borrow_mut().drain(..).collect();
     let next_fresh = lw.counter.get();
-    Ok(Lowered { datatypes, goals: out, extra_hyps, triggers, bound_skipped, next_fresh })
+    Ok(Lowered {
+        datatypes,
+        goals: out,
+        extra_hyps,
+        range_axioms,
+        triggers,
+        bound_skipped,
+        next_fresh,
+    })
 }
 
 impl Lowered {
@@ -440,6 +478,10 @@ struct Lowerer<'e> {
     /// state (see [`Lowered::bound_skipped`] and
     /// [`Lowerer::note_result_positivity`]). Reset per goal.
     bound_skipped: Cell<bool>,
+    /// Range axioms built so far ([`Lowered::range_axioms`]).
+    range_axioms: RefCell<Vec<CTerm>>,
+    /// Heads (symbol name, bound) already given a range axiom (dedup).
+    seen_range_heads: RefCell<HashSet<(String, i128)>>,
 }
 
 /// Deepest [`Lowerer::lower_term`] nesting before the query abstains.
@@ -950,8 +992,10 @@ impl Lowerer<'_> {
                         .map_err(|e| unl(format!("ill-typed application of `{name}`: {e}")))?;
                 }
                 // The RESULT sort may be a refinement carrier (`Nat`/`WNat`).
-                if let Some((_, cod)) = peel_pis(&decl.ty, args.len()) {
-                    self.note_result_positivity(&cod, &cur, frames, Bound::New);
+                if let Some((doms, cod)) = peel_pis(&decl.ty, args.len()) {
+                    let head = leaf(&name, self.lower_sort(&decl.ty)?, &decl.modality, self.env.is_literal(&name));
+                    let site = RangeHead { name: &name, head, params: &doms };
+                    self.note_result_positivity(&cod, &cur, frames, Bound::New(Some(site)));
                 }
                 Ok(cur)
             }
@@ -1005,14 +1049,16 @@ impl Lowerer<'_> {
         let Some(fty) = doms.get(i) else { return Ok(None) };
         let dsort = self.lower_sort(&rty)?;
         let fsort = self.lower_sort(fty)?;
-        let mut cur = CTerm::const_(name, cfun(dsort, fsort)?);
+        let head = CTerm::const_(name, cfun(dsort, fsort)?);
+        let mut cur = head.clone();
         for a in args {
             cur = capp(cur, self.lower_term(a, frames)?)?;
         }
         // A selector's RESULT may be a refinement carrier: `data P = mk(v: Nat)`
         // gives `v(p) : Nat`, so `v(p) ≥ 1` — a constraint the collapse to `Int`
         // otherwise forgets, and `axiom: v(p) = 0` then looked satisfiable.
-        self.note_result_positivity(fty, &cur, frames, Bound::New);
+        let site = RangeHead { name, head, params: std::slice::from_ref(&rty) };
+        self.note_result_positivity(fty, &cur, frames, Bound::New(Some(site)));
         Ok(Some(cur))
     }
 
@@ -1434,14 +1480,17 @@ impl Lowerer<'_> {
             for (i, f) in fields.iter().enumerate() {
                 let fsort = self.lower_sort(f)?;
                 let sel = adsmt_names::selector(cname, i);
-                let sel_app = capp(CTerm::const_(&sel, cfun(major_sort.clone(), fsort)?), major_c.clone())?;
+                let sel_head = CTerm::const_(&sel, cfun(major_sort.clone(), fsort)?);
+                let sel_app = capp(sel_head.clone(), major_c.clone())?;
                 // The minor's field binder IS this selector application, so a
                 // `Nat`/`WNat` field is a `Nat`/`WNat`-sorted term like the one
                 // `try_selector` bounds: hoisted when the scrutinee is closed,
                 // flagged as skipped under a binder. Without it `match p {
                 // mk(n) => n != 0 }` over `mk(v: Nat)` had the countermodel
                 // `n = 0`.
-                self.note_result_positivity(f, &sel_app, frames, Bound::New);
+                let ind = Term::cnst(ind_name);
+                let site = RangeHead { name: &sel, head: sel_head, params: std::slice::from_ref(&ind) };
+                self.note_result_positivity(f, &sel_app, frames, Bound::New(Some(site)));
                 sels.push(sel_app);
             }
             // tester by equality:  major = c_j(sel_0(major), …).  Build the
@@ -1763,12 +1812,17 @@ impl Lowerer<'_> {
     /// variable ([`Self::mentions_a_binder`]), wherever they sit. `extra_hyps` is
     /// asserted at top level, so a term mentioning a binder's `Var` would be a
     /// different, implicitly universally quantified variable there. For such a
-    /// term an opaque result's bound ([`Bound::New`]) is SKIPPED and the goal
-    /// is flagged ([`Lowered::bound_skipped`]): its lowering is weaker than the
+    /// term an opaque result's bound ([`Bound::New`]) is stated for the
+    /// SYMBOL instead, as a [range axiom](Lowered::range_axioms) —
+    /// `∀d. sel(d) ≥ 1`, `∀x̄. guards ⇒ f(x̄) ≥ 1` — which is exactly the
+    /// kernel's typing of the head and so covers this application wherever it
+    /// sits. Only when no axiom can be built (no declared first-order head, or
+    /// a sort that does not lower) is the bound SKIPPED and the goal flagged
+    /// ([`Lowered::bound_skipped`]): its lowering is then weaker than the
     /// kernel's, so a consumer may keep its `unsat` but must not report its
-    /// `sat`. (This doc used to promise "the query keeps its (sound) abstain";
-    /// it did not — `fn f(x: Int): Nat` / `goal: forall y: Int. f(y) != 0`
-    /// came back `sat`.)
+    /// `sat`. (The flag alone was the first fix — `fn f(x: Int): Nat` /
+    /// `goal: forall y: Int. f(y) != 0` had come back `sat` — and it cost every
+    /// such `sat`; the axiom gives them back.)
     ///
     /// Closed sums and products (`Nat.add`/`Nat.mul`/`WNat.add`/`WNat.mul`,
     /// see [`Self::try_arith`]) come through here too ([`Bound::Entailed`]):
@@ -1781,18 +1835,23 @@ impl Lowerer<'_> {
         result_sort: &Term,
         lowered: &CTerm,
         frames: &[Frame],
-        kind: Bound,
+        kind: Bound<'_>,
     ) {
         let Some(lo) = self.refinement_lo(result_sort) else { return };
+        let is_new = matches!(kind, Bound::New(_));
         if Self::mentions_a_binder(lowered, frames) {
             // Not hoistable. An opaque application's bound is NEW information
-            // (nothing else states `f(y) ≥ 1`), so the goal is now lowered over
-            // a weaker theory and must not yield `sat`. A closed product's
-            // bound is ENTAILED by its operands' own (which are in scope as
-            // guards or flagged themselves), so skipping it loses no
-            // constraint — only the nonlinear shortcut.
-            if kind == Bound::New {
-                self.bound_skipped.set(true);
+            // (nothing else states `f(y) ≥ 1`): state it for the head symbol
+            // as a range axiom, or — when that cannot be built — flag the goal,
+            // which is then lowered over a weaker theory and must not yield
+            // `sat`. A closed product's bound is ENTAILED by its operands' own
+            // (which are in scope as guards or stated themselves), so skipping
+            // it loses no constraint — only the nonlinear shortcut.
+            if let Bound::New(site) = kind {
+                let stated = site.is_some_and(|site| self.note_range_axiom(site, lo).is_ok());
+                if !stated {
+                    self.bound_skipped.set(true);
+                }
             }
             return;
         }
@@ -1805,9 +1864,63 @@ impl Lowerer<'_> {
         }
         match self.positivity(lo, lowered.clone()) {
             Ok(hyp) => self.extra_hyps.borrow_mut().push(hyp),
-            Err(_) if kind == Bound::New => self.bound_skipped.set(true),
+            Err(_) if is_new => self.bound_skipped.set(true),
             Err(_) => {}
         }
+    }
+
+    /// Record the range axiom of `site`'s head symbol, whose result carries
+    /// the refinement bound `lo` (see [`Lowered::range_axioms`]). Once per
+    /// (symbol, bound). `Err` means no axiom could be built; the caller then
+    /// flags the goal instead.
+    ///
+    /// ```text
+    /// ∀x₁ … xₙ. (⋀ xᵢ ≥ loᵢ  for each Nat/WNat parameter) ⇒ head(x₁, …, xₙ) ≥ lo
+    /// ```
+    ///
+    /// The binders are fresh generated names (`!x.N`, the same counter as every
+    /// other binder of the query); a parameter of function sort is refused —
+    /// a quantifier over functions is not something the engine instantiates.
+    fn note_range_axiom(&self, site: RangeHead<'_>, lo: i128) -> Result<(), LowerError> {
+        let key = (site.name.to_string(), lo);
+        if self.seen_range_heads.borrow().contains(&key) {
+            return Ok(());
+        }
+        let mut ty = site.head.type_of();
+        let mut app = site.head.clone();
+        let mut vars = Vec::with_capacity(site.params.len());
+        let mut guards = Vec::new();
+        for p in site.params {
+            let Some((dom, cod)) = ty.dest_fun() else {
+                return Err(unl("range axiom: the head has fewer parameters than its kernel type"));
+            };
+            if dom.is_fun() {
+                return Err(unl("range axiom: a function-sorted parameter"));
+            }
+            let v = CVar { name: self.fresh(), ty: dom.clone() };
+            let v_term = CTerm::var(&v.name, dom);
+            if let Some(plo) = self.refinement_lo(p) {
+                guards.push(self.positivity(plo, v_term.clone())?);
+            }
+            app = capp(app, v_term)?;
+            vars.push(v);
+            ty = cod;
+        }
+        let mut acc = self.positivity(lo, app)?;
+        let mut guards = guards.into_iter();
+        if let Some(first) = guards.next() {
+            let mut guard = first;
+            for g in guards {
+                guard = CTerm::mk_and(guard, g).map_err(meq)?;
+            }
+            acc = CTerm::mk_imp(guard, acc).map_err(meq)?;
+        }
+        for v in vars.into_iter().rev() {
+            acc = CTerm::mk_forall(v, acc).map_err(meq)?;
+        }
+        self.seen_range_heads.borrow_mut().insert(key);
+        self.range_axioms.borrow_mut().push(acc);
+        Ok(())
     }
 
     /// Whether the lowered term `t` depends on a binder in `frames`: it
@@ -1899,13 +2012,26 @@ impl Lowerer<'_> {
 struct NotThePreludeOperator;
 
 /// What a result bound handed to [`Lowerer::note_result_positivity`] is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Bound {
+enum Bound<'a> {
     /// The bound of an opaque `Nat`/`WNat`-sorted application (an
     /// uninterpreted function's result, a selector): nothing else states it.
-    New,
+    /// Carries the application's head, from which a range axiom is built
+    /// when the application cannot be hoisted.
+    New(Option<RangeHead<'a>>),
     /// The bound of a closed product: it follows from the operands' bounds.
     Entailed,
+}
+
+/// The head of an opaque `Nat`/`WNat`-valued application, for its range axiom
+/// ([`Lowerer::note_range_axiom`]).
+struct RangeHead<'a> {
+    /// The symbol's name (the dedup key).
+    name: &'a str,
+    /// The lowered head leaf — the very term the application is built on.
+    head: CTerm,
+    /// The kernel parameter sorts, one per applied argument (their
+    /// refinement bounds become the axiom's guards).
+    params: &'a [Term],
 }
 
 /// Does de Bruijn `Bound(idx)` (relative to the top of `t`) occur in `t`? Used

@@ -109,9 +109,14 @@ Under a binder a product that mentions a bound variable is not hoisted (it is
 not closed) and needs nothing: the binder guards of 3c are in scope and entail
 its bound. An opaque `S`-valued application (function result, selector,
 `match` field) that mentions a bound variable is different: nothing else
-states its bound, so skipping it lowers the goal over a weaker theory. The
-lowering flags such a goal (`Lowered::bound_skipped`), and the consumers
-(`adsmtc`'s driver, `lukb_solve`, `lower_solve`) report its `sat` as
+states its bound. It is stated once per SYMBOL as a range axiom
+(`Lowered::range_axioms`, kept apart from the hoisted `extra_hyps`):
+`∀d. sel(d) ≥ lo` for a selector, `∀x̄. (⋀ dom_Sᵢ(xᵢ)) ⇒ f(x̄) ≥ lo` for a
+function, the guards being the refinement-sorted parameters' own. That is
+the kernel's typing of the head, restated, so it is true; consumers assert it
+with the hypotheses. Only when no axiom can be built (no declared
+first-order head, a function-sorted parameter, a sort that does not lower)
+is the goal flagged (`Lowered::bound_skipped`) and its `sat` reported as
 `unknown`; `unsat` stands. A term under a binder that mentions none of the
 binder's variables is closed and is hoisted like one at top level.
 
@@ -123,8 +128,12 @@ alone, so a successful recheck of its certificate says the refutation follows
 from the assumptions and says nothing about closure. This is the trust class
 the positivity of constants and of closed applications (3c) is already in. It
 is an instance of the definition-versus-axiom question: a refinement is a
-hidden axiom unless the certificate names it as lowering-asserted. Naming it
-needs a provenance field on certificate assumptions, which does not exist yet.
+hidden axiom unless the certificate names it as lowering-asserted. It is now
+named: `Certificate::conventions` lists the `Assume` steps whose proposition
+the lowering added (and the instances of a range axiom), the re-check tallies
+them as `TrustSource::Convention`, the trust header prints them apart from
+user assumptions, and the emitters label them. An absent field is the old
+behaviour (nothing marked).
 
 The dedup of hoisted bounds is keyed on the pair (lowered term, bound). The
 collapse erases the carrier, so `WNat.mul (nat2wnat a) (nat2wnat b)` and

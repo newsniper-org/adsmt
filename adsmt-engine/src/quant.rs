@@ -300,8 +300,16 @@ pub fn instantiate_one(
 /// which never matches a ground predicate atom `(P c)` (heads `=` vs
 /// `P` differ), so the e-matcher fired no instantiation and the engine
 /// returned a spurious `sat` (the model violated the un-instantiated
-/// `∀`). The int-sorted analog `∀x. (> (f x) 0)` worked only because its
-/// body is a single arith atom, already a usable trigger.
+/// `∀`).
+///
+/// Arithmetic comparisons (`>= <= > <`) are decomposed the same way, but
+/// only into their APPLICATION sides: the lowering's range axiom
+/// `∀d. sel(d) >= 1` triggers on `sel(d)`. As a whole-atom pattern it
+/// matched only a ground atom of exactly that shape, which essentially never
+/// occurs, so instances came from tier-3 enumeration alone. A side that is the
+/// bare bound variable (`x >= 1`) is not a trigger — it would match every
+/// ground term of the sort — so a comparison with no application side keeps
+/// the whole atom, as before.
 fn collect_trigger_patterns(body: &Term, v: &Arc<Var>) -> Vec<Term> {
     fn walk(t: &Term, v: &Arc<Var>, out: &mut Vec<Term>) {
         if !mentions(t, v) {
@@ -331,7 +339,38 @@ fn collect_trigger_patterns(body: &Term, v: &Arc<Var>) -> Vec<Term> {
             walk(&b, v, out);
             return;
         }
+        // An arithmetic comparison is decomposed like `=`, but only into
+        // APPLICATION sides: `∀d. sel(d) >= 1` must trigger on `sel(d)` (the
+        // whole atom never occurs ground, so as a pattern it never fires),
+        // while `x >= 1` with `x` the bound variable itself keeps the whole
+        // atom — a bare-variable trigger would match every ground term of the
+        // sort, every round. Instances are consequences of the quantifier, so
+        // a different trigger set can only move a verdict between
+        // unknown and a decided one, never make one wrong.
+        if let Some((a, b)) = dest_comparison(t) {
+            let mut sides = Vec::new();
+            walk(&a, v, &mut sides);
+            walk(&b, v, &mut sides);
+            sides.retain(|p| !matches!(p.kind(), TermInner::Var(_)));
+            if sides.is_empty() {
+                out.push(t.clone());
+            } else {
+                out.extend(sides);
+            }
+            return;
+        }
         out.push(t.clone());
+    }
+    /// `(op a b)` for an arithmetic comparison `op ∈ {>=, <=, >, <}`.
+    fn dest_comparison(t: &Term) -> Option<(Term, Term)> {
+        if let TermInner::App(outer, b) = t.kind()
+            && let TermInner::App(op, a) = outer.kind()
+            && let TermInner::Const(c) = op.kind()
+            && matches!(c.name.as_str(), ">=" | "<=" | ">" | "<")
+        {
+            return Some((a.clone(), b.clone()));
+        }
+        None
     }
     fn mentions(t: &Term, v: &Arc<Var>) -> bool {
         t.free_vars().iter().any(|fv| **fv == **v)
@@ -363,6 +402,34 @@ mod tests {
         assert!(u.len() >= 3);
         let strs: Vec<String> = u.iter().map(|t| t.to_string()).collect();
         assert!(strs.iter().any(|s| s.contains("a")));
+    }
+
+    #[test]
+    fn a_comparison_triggers_on_its_application_side() {
+        let sel = Term::const_("sel", Type::fun(int_(), int_()).unwrap());
+        let ge = Term::const_(">=", Type::fun(int_(), Type::fun(int_(), Type::bool_()).unwrap()).unwrap());
+        let one = Term::const_("1", int_());
+        let x = Arc::new(Var { name: "x".into(), ty: int_() });
+        let xt = Term::Var(x.clone());
+        let sel_x = Term::app(sel, xt.clone()).unwrap();
+        // ∀x. sel(x) >= 1  ⤳  trigger `sel(x)`, not the whole atom
+        let body = Term::app(Term::app(ge.clone(), sel_x.clone()).unwrap(), one.clone()).unwrap();
+        assert_eq!(collect_trigger_patterns(&body, &x), vec![sel_x.clone()]);
+        // ∀x. x >= 1  ⤳  no application side: the whole atom, never bare `x`
+        let bare = Term::app(Term::app(ge.clone(), xt.clone()).unwrap(), one.clone()).unwrap();
+        assert_eq!(collect_trigger_patterns(&bare, &x), vec![bare.clone()]);
+        // ∀x. x >= 1 ⇒ sel(x) >= 1  ⤳  `x >= 1` (whole) and `sel(x)`
+        let imp = Term::mk_imp(bare.clone(), body).unwrap();
+        assert_eq!(collect_trigger_patterns(&imp, &x), vec![bare, sel_x.clone()]);
+        // and it fires against a ground `sel(c)`
+        let c = Term::const_("c", int_());
+        let sel_c = Term::app(Term::const_("sel", Type::fun(int_(), int_()).unwrap()), c.clone()).unwrap();
+        let mut u = TermUniverse::new();
+        u.insert(sel_c.clone());
+        u.insert(c);
+        let body = Term::app(Term::app(ge, sel_x).unwrap(), one).unwrap();
+        let insts = instantiate_one(&x, &body, &u);
+        assert!(insts.iter().any(|t| t.to_string().contains("sel")), "{insts:?}");
     }
 
     #[test]

@@ -28,7 +28,7 @@ fn decide(env: &Env, goals: &[Term]) -> V {
             return V::Unknown;
         }
     }
-    for g in l.goals.into_iter().chain(l.extra_hyps) {
+    for g in l.goals.into_iter().chain(l.extra_hyps).chain(l.range_axioms) {
         s.assert(g);
     }
     match s.check_sat() {

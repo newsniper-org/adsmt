@@ -204,7 +204,40 @@ pub struct LinArith {
         Vec<(String, i128)>,
         Vec<(String, String)>,
         Option<String>,
+        Vec<Deferred>,
     )>,
+    /// Multi-variable linear literals the pool cannot store, kept so `check`
+    /// can ask whether the single-variable bounds already ENTAIL them (see
+    /// [`Deferred`]). One that is not entailed arms `incomplete` exactly as
+    /// dropping it used to. Scoped alongside `bounds`.
+    deferred: Vec<Deferred>,
+}
+
+/// A dropped multi-variable literal `Σ cᵢ·xᵢ + c ⋈ 0` (`⋈` one of
+/// `>= > <= <`, or `!=` for a disequality), its polarity already folded in.
+///
+/// The pool stores single-variable bounds and two-variable entries only, so
+/// such a literal used to arm the incompleteness backstop at once — even when
+/// it says nothing the bounds do not already say. The lowering's closed-sum
+/// bound is the measured case: `n : Nat`, `w : WNat` make
+/// `w + w + (if v > w then n else w) ≥ 0` true, but its lifted branch atom
+/// `n + 2·w ≥ 0` is two-variable with a coefficient, was dropped, and turned
+/// the `sat` of `(w + w) + (if v > w then n else w) = 0` into `unknown`.
+///
+/// Dropping a literal is harmless when every assignment within the stored
+/// bounds satisfies it: any model of the stored constraints (the bounds are
+/// among them) satisfies the literal too, so nothing was lost. `check`
+/// evaluates the interval of `Σ cᵢ·xᵢ + c` over the bounds and arms the
+/// backstop only for a literal that interval does not decide true. This
+/// never adds a conflict; it only declines to arm the backstop for a
+/// literal that is provably redundant.
+#[derive(Clone, Debug)]
+struct Deferred {
+    coeffs: BTreeMap<String, i128>,
+    c: i128,
+    op: &'static str,
+    /// The `incomplete` reason to arm if the literal is not entailed.
+    reason: String,
 }
 
 impl LinArith {
@@ -212,13 +245,13 @@ impl LinArith {
         Self { name_: "LIA", bounds: HashMap::new(), two_vars: Vec::new(),
                diseqs: Vec::new(), var_diseqs: Vec::new(), conflict: None,
                incomplete: None, iface_names: HashMap::new(), key_terms: HashMap::new(),
-               cur_src: None, pending_why: None, scope_stack: Vec::new() }
+               cur_src: None, pending_why: None, scope_stack: Vec::new(), deferred: Vec::new() }
     }
     pub fn lra() -> Self {
         Self { name_: "LRA", bounds: HashMap::new(), two_vars: Vec::new(),
                diseqs: Vec::new(), var_diseqs: Vec::new(), conflict: None,
                incomplete: None, iface_names: HashMap::new(), key_terms: HashMap::new(),
-               cur_src: None, pending_why: None, scope_stack: Vec::new() }
+               cur_src: None, pending_why: None, scope_stack: Vec::new(), deferred: Vec::new() }
     }
 
     /// An arithmetic atom is about to be dropped. If the reason is that WE
@@ -263,6 +296,101 @@ impl LinArith {
     /// (cold) first drop.
     fn note_incomplete(&mut self, reason: impl FnOnce() -> String) {
         self.incomplete.get_or_insert_with(reason);
+    }
+
+    /// A multi-variable linear literal the pool cannot store: keep it as a
+    /// [`Deferred`] for `check` to test against the bounds, or — when it does
+    /// not reduce to `Σ cᵢ·xᵢ + c ⋈ 0` — arm the backstop now, as before.
+    ///
+    /// The result is what `assert` answers: a deferred literal is
+    /// `Accepted` — its meaning is now held, and `check` either finds it
+    /// entailed or arms the backstop itself — while one that could not be
+    /// deferred stays `Ignored`, as before.
+    fn defer_multivar(&mut self, lit: &Literal, eq: bool, reason: String) -> AssertResult {
+        let form = (|| {
+            let (op, a, b) = if eq {
+                let (a, b) = lit.term.dest_eq()?;
+                // only a disequality is deferred (an equality is two bounds,
+                // and its drop path is a different one)
+                if lit.polarity {
+                    return None;
+                }
+                ("!=", a, b)
+            } else {
+                let (op, a, b) = dest_comparison(&lit.term)?;
+                let op = if lit.polarity { op } else { negate_cmp(op)? };
+                (op, a, b)
+            };
+            let (ma, ca) = Self::linearize(&a)?;
+            let (mb, cb) = Self::linearize(&b)?;
+            let c = ca.checked_sub(cb)?;
+            let mut diff = ma;
+            for (k, v) in mb {
+                let e = diff.entry(k).or_insert(0);
+                *e = e.checked_sub(v)?;
+            }
+            diff.retain(|_, v| *v != 0);
+            Some(Deferred { coeffs: diff, c, op, reason: reason.clone() })
+        })();
+        match form {
+            Some(d) => {
+                self.deferred.push(d);
+                AssertResult::Accepted
+            }
+            None => {
+                self.note_incomplete(|| reason);
+                AssertResult::Ignored
+            }
+        }
+    }
+
+    /// The interval of `Σ cᵢ·xᵢ + c` over the stored bounds, as
+    /// `(lower, upper)`, each `(value, strict)` or `None` when unbounded on
+    /// that side (or on overflow).
+    fn deferred_range(&self, d: &Deferred) -> (Option<BoundValue>, Option<BoundValue>) {
+        let mut lo: Option<BoundValue> = Some((d.c, false));
+        let mut hi: Option<BoundValue> = Some((d.c, false));
+        for (x, &k) in &d.coeffs {
+            let b = self.bounds.get(x);
+            let (xl, xu) = (b.and_then(|b| b.lower), b.and_then(|b| b.upper));
+            // `k·x` is bounded below by `k·lower(x)` when k > 0, `k·upper(x)` when k < 0.
+            let (for_lo, for_hi) = if k > 0 { (xl, xu) } else { (xu, xl) };
+            lo = match (lo, for_lo) {
+                (Some((s, st)), Some((v, vs))) => {
+                    k.checked_mul(v).and_then(|p| s.checked_add(p)).map(|n| (n, st || vs))
+                }
+                _ => None,
+            };
+            hi = match (hi, for_hi) {
+                (Some((s, st)), Some((v, vs))) => {
+                    k.checked_mul(v).and_then(|p| s.checked_add(p)).map(|n| (n, st || vs))
+                }
+                _ => None,
+            };
+        }
+        (lo, hi)
+    }
+
+    /// Does every assignment within the stored bounds satisfy `d`?
+    fn deferred_entailed(&self, d: &Deferred) -> bool {
+        let (lo, hi) = self.deferred_range(d);
+        // `lo = (v, strict)`: the expression is ≥ v, or > v when strict.
+        let above = |z: i128, strict_needed: bool| match lo {
+            Some((v, st)) => v > z || (v == z && (!strict_needed || st)),
+            None => false,
+        };
+        let below = |z: i128, strict_needed: bool| match hi {
+            Some((v, st)) => v < z || (v == z && (!strict_needed || st)),
+            None => false,
+        };
+        match d.op {
+            ">=" => above(0, false),
+            ">" => above(0, true),
+            "<=" => below(0, false),
+            "<" => below(0, true),
+            "!=" => above(0, true) || below(0, true),
+            _ => false,
+        }
     }
 
     /// Count the distinct variables in an arithmetic *atom* (a comparison or
@@ -2640,6 +2768,35 @@ impl Theory for LinArith {
             // variable is what keeps `(= (f x) 5)` on its old path — a constant
             // is something congruence CAN match against, so arming there would
             // trade a real completeness loss for no soundness gain.
+            // #N3, the equality twin: `t = k` with `t` an Int/Real-sorted term
+            // the linear parser cannot decompose (an application, a
+            // selector). It stays UF's literal exactly as before — `Ignored`,
+            // with whatever backstop it armed before — but its two bounds
+            // `t ≤ k`, `t ≥ k` are recorded on `t`'s interface variable, so a
+            // bound on the same term elsewhere (`sel(sk) ≥ 1` against
+            // `sel(sk) = 0`) is now a conflict. Like the comparison case this
+            // opens only the `unsat` direction: the bounds are facts about
+            // the term's value, and `Ignored` keeps `sat` as conservative as
+            // it was.
+            let app_lit = match (Self::int_lit(&a), Self::int_lit(&b)) {
+                (None, Some(k)) => Some((a.clone(), k)),
+                (Some(k), None) => Some((b.clone(), k)),
+                _ => None,
+            };
+            if let Some((t, k)) = app_lit
+                && !matches!(t.kind(), TermInner::Var(_))
+                && Self::linearize(&t).is_none()
+                && let Some(var) = self.iface_name(&t)
+            {
+                for op in ["<=", ">="] {
+                    if let Some(w) = self.record_bound(var.clone(), op, k) {
+                        self.conflict = Some(w.clone());
+                        return AssertResult::Conflict { witness: w };
+                    }
+                }
+                self.arm_if_dropped_arith(&lit.term, "equality");
+                return AssertResult::Ignored;
+            }
             let asymmetric_arith = match (Self::linearize(&a), Self::linearize(&b)) {
                 (Some((m, _)), None) | (None, Some((m, _))) => !m.is_empty(),
                 _ => false,
@@ -2751,9 +2908,10 @@ impl Theory for LinArith {
             // Arm the backstop (#351); a non-arithmetic disequality (`(f x) ≠ 5`)
             // linearizes to `None` and stays a sound pure-UF literal.
             if Self::is_multivar_arith(&lit.term) {
-                self.note_incomplete(|| {
-                    format!("multi-variable linear disequality `{}` not representable", lit.term)
-                });
+                let reason =
+                    format!("multi-variable linear disequality `{}` not representable", lit.term);
+                // A disequality is equality-shaped: UF keeps it either way.
+                let _ = self.defer_multivar(&lit, true, reason);
             } else {
                 self.arm_if_dropped_arith(&lit.term, "disequality");
             }
@@ -2821,12 +2979,11 @@ impl Theory for LinArith {
             // didn't claim (e.g. `(not (<= (+ x y z) 5))`) is dropped — arm
             // the backstop (#351) so `check` can't fabricate a Sat.
             if Self::is_multivar_arith(&lit.term) {
-                self.note_incomplete(|| {
-                    format!("multi-variable linear comparison `{}` not representable", lit.term)
-                });
-            } else {
-                self.arm_if_dropped_arith(&lit.term, "comparison");
+                let reason =
+                    format!("multi-variable linear comparison `{}` not representable", lit.term);
+                return self.defer_multivar(&lit, false, reason);
             }
+            self.arm_if_dropped_arith(&lit.term, "comparison");
             return AssertResult::Ignored;
         }
         if let Some((var, op, k)) = Self::parse_comparison(&lit.term) {
@@ -2853,12 +3010,11 @@ impl Theory for LinArith {
         // couldn't represent — arm the backstop (#351). Non-arithmetic atoms
         // linearize to `None` and stay sound pure-UF / other-theory literals.
         if Self::is_multivar_arith(&lit.term) {
-            self.note_incomplete(|| {
-                format!("multi-variable linear comparison `{}` not representable", lit.term)
-            });
-        } else {
-            self.arm_if_dropped_arith(&lit.term, "comparison");
+            let reason =
+                format!("multi-variable linear comparison `{}` not representable", lit.term);
+            return self.defer_multivar(&lit, false, reason);
         }
+        self.arm_if_dropped_arith(&lit.term, "comparison");
         AssertResult::Ignored
     }
 
@@ -2914,6 +3070,14 @@ impl Theory for LinArith {
                 };
                 self.conflict = Some(w.clone());
                 return CheckResult::Unsat { witness: w };
+            }
+        }
+        // A dropped multi-variable literal the bounds do not entail is a lost
+        // constraint after all: arm the backstop for it now (see `Deferred`).
+        if self.conflict.is_none() && self.incomplete.is_none() {
+            if let Some(d) = self.deferred.iter().find(|d| !self.deferred_entailed(d)) {
+                let reason = d.reason.clone();
+                self.note_incomplete(|| reason);
             }
         }
         match &self.conflict {
@@ -2982,12 +3146,14 @@ impl Theory for LinArith {
             self.diseqs.clone(),
             self.var_diseqs.clone(),
             self.incomplete.clone(),
+            self.deferred.clone(),
         ));
     }
 
     fn pop(&mut self, levels: u32) {
         for _ in 0..levels {
-            if let Some((b, tv, dq, vdq, inc)) = self.scope_stack.pop() {
+            if let Some((b, tv, dq, vdq, inc, dfr)) = self.scope_stack.pop() {
+                self.deferred = dfr;
                 self.bounds = b;
                 self.two_vars = tv;
                 self.diseqs = dq;
@@ -3007,6 +3173,7 @@ impl Theory for LinArith {
         self.var_diseqs.clear();
         self.conflict = None;
         self.incomplete = None;
+        self.deferred.clear();
         self.scope_stack.clear();
     }
 }
@@ -3145,7 +3312,8 @@ mod tests {
     #[test]
     fn multivar_comparison_drops_to_unknown() {
         // `x + y + z ≤ 5` is a three-variable comparison the 1-var/2-var parsers
-        // can't claim — dropped, so the verdict downgrades to `Unknown`.
+        // can't claim — deferred, and with no bounds to entail it the verdict
+        // downgrades to `Unknown` at `check`.
         let mut t = LinArith::lia();
         let x = Term::var("x", int_ty());
         let y = Term::var("y", int_ty());
@@ -3159,9 +3327,77 @@ mod tests {
         .unwrap();
         assert!(matches!(
             t.assert(Literal::positive(cmp).unwrap()),
-            AssertResult::Ignored
+            AssertResult::Accepted
         ));
         assert!(matches!(t.check(), CheckResult::Unknown { .. }));
+    }
+
+    fn cmp3(op: &str, lhs: Term, k: i128) -> Term {
+        let ty = Type::fun(int_ty(), Type::fun(int_ty(), Type::bool_()).unwrap()).unwrap();
+        Term::app(Term::app(Term::const_(op, ty), lhs).unwrap(), Term::const_(&format!("int:{k}"), int_ty()))
+            .unwrap()
+    }
+
+    /// A multi-variable literal the single-variable bounds ENTAIL is not a
+    /// lost constraint: `n ≥ 1, w ≥ 0 ⊢ n + 2·w ≥ 0` (the lowering's
+    /// closed-sum bound, lifted out of an `ite`).
+    #[test]
+    fn an_entailed_multivar_comparison_does_not_arm_the_backstop() {
+        let mut t = LinArith::lia();
+        let n = Term::var("n", int_ty());
+        let w = Term::var("w", int_ty());
+        for (v, k) in [(n.clone(), 1), (w.clone(), 0)] {
+            assert!(matches!(t.assert(Literal::positive(cmp3(">=", v, k)).unwrap()), AssertResult::Accepted));
+        }
+        let two_w = binop("*", Term::const_("int:2", int_ty()), w.clone());
+        let lit = cmp3(">=", binop("+", n.clone(), two_w.clone()), 0);
+        t.assert(Literal::positive(lit).unwrap());
+        assert!(matches!(t.check(), CheckResult::Sat), "entailed by the bounds");
+        // Strict: `n + 2w > 0` is entailed too (n ≥ 1); `n + 2w > 1` is not.
+        t.push();
+        t.assert(Literal::positive(cmp3(">", binop("+", n.clone(), two_w.clone()), 0)).unwrap());
+        assert!(matches!(t.check(), CheckResult::Sat));
+        t.assert(Literal::positive(cmp3(">", binop("+", n.clone(), two_w.clone()), 1)).unwrap());
+        assert!(matches!(t.check(), CheckResult::Unknown { .. }), "not entailed: backstop");
+        t.pop(1);
+        // The pop un-drops it: back to a decided `Sat`.
+        assert!(matches!(t.check(), CheckResult::Sat));
+        // A NEGATED literal is deferred with its polarity: `¬(n + 2w ≥ 0)` is
+        // `n + 2w < 0`, which the bounds do not entail.
+        t.push();
+        t.assert(Literal::negative(cmp3(">=", binop("+", n, two_w), 0)).unwrap());
+        assert!(!matches!(t.check(), CheckResult::Sat), "never a Sat on a refuted literal");
+        t.pop(1);
+    }
+
+    /// An unbounded variable decides nothing: no entailment, backstop armed.
+    #[test]
+    fn a_multivar_comparison_over_an_unbounded_variable_stays_unknown() {
+        let mut t = LinArith::lia();
+        let n = Term::var("n", int_ty());
+        let m = Term::var("m", int_ty());
+        t.assert(Literal::positive(cmp3(">=", n.clone(), 1)).unwrap());
+        let two_m = binop("*", Term::const_("int:2", int_ty()), m);
+        t.assert(Literal::positive(cmp3(">=", binop("+", n, two_m), 0)).unwrap());
+        assert!(matches!(t.check(), CheckResult::Unknown { .. }));
+    }
+
+    /// `app = k` records `app`'s bounds on its interface variable, so another
+    /// bound on the same application conflicts (`sel(c) = 0 ∧ sel(c) ≥ 1`).
+    #[test]
+    fn an_application_equal_to_a_literal_bounds_its_interface_variable() {
+        let mut t = LinArith::lia();
+        let sel = Term::const_("sel", Type::fun(Type::const_("P", Kind::Type), int_ty()).unwrap());
+        let c = Term::var("c", Type::const_("P", Kind::Type));
+        let app = Term::app(sel, c).unwrap();
+        let eq = Term::mk_eq(app.clone(), Term::const_("int:0", int_ty())).unwrap();
+        // still UF's literal: `Ignored`, as before
+        assert!(matches!(t.assert(Literal::positive(eq).unwrap()), AssertResult::Ignored));
+        let r = t.assert(Literal::positive(cmp3(">=", app, 1)).unwrap());
+        assert!(
+            matches!(r, AssertResult::Conflict { .. }) || matches!(t.check(), CheckResult::Unsat { .. }),
+            "{r:?}"
+        );
     }
 
     #[test]

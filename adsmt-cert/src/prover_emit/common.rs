@@ -42,6 +42,12 @@
 //!    source (constraint (3)(C) rule 1). A `sorry` would hide it: it
 //!    would claim trust that the accounting never shows.
 //!
+//!    A LOWERING CONVENTION ([`Certificate::conventions`]: a `Nat`/`WNat`
+//!    bound the lu-kb lowering asserted) is not an assumption in this
+//!    sense: it is an `Assume` premise like the program's hypotheses and
+//!    is rendered as one, but labelled ([`convention_premises`]) and
+//!    tallied apart in the trust header.
+//!
 //! 4. **Compound kernel rules emit real proof terms.** Since the
 //!    v0.19 K-full upgrade, `Trans`/`MkComb`/`EqMp`/`Deduct`/`Abs`/
 //!    `Beta`/`Inst`/`InstType` lower to the prover's native combinators
@@ -266,6 +272,19 @@ pub fn populate_direct_required(cert: &mut Certificate) {
     for step in &mut cert.steps {
         step.direct_required_classical = direct_required_for_body(&step.body);
     }
+}
+
+/// The `Assume` steps of `cert` marked as lowering conventions
+/// ([`Certificate::conventions`]), in step order — the premises a backend
+/// should label as asserted by the lowering rather than by the program.
+/// A backend still renders them exactly as any other `Assume` (a premise,
+/// never an axiom): the marking is provenance, not a different proof rule.
+pub fn convention_premises(cert: &Certificate) -> Vec<crate::canonical::StepId> {
+    cert.steps
+        .iter()
+        .filter(|s| matches!(s.body, StepBody::Assume(_)) && cert.is_convention(s.id))
+        .map(|s| s.id)
+        .collect()
 }
 
 /// Return the list of parent [`StepId`](crate::canonical::StepId)s a step references.

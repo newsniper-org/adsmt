@@ -1244,18 +1244,31 @@ the same `+`/`*` as `Int.add`/`Int.mul`: `Nat.add x y` and
   | conditional `a ≥ lo ∧ b ≥ lo ⟹ a + b ≥ lo` | 12 | 1 (the same) |
 
   All 15 are `unsat` per z3 and cvc5; case 98 is `sat` per both. The lost
-  `sat` comes from an atom on a compound sum stopping the engine from
-  finding a countermodel, under either form. No choice gives a wrong answer.
+  `sat` came from the bound's lifted branch atom `n + 2·w ≥ 0`: two variables
+  with a coefficient, which the native bound + two-variable store cannot hold,
+  so it was dropped and the incompleteness backstop armed. Since 2026-12-06
+  (A6) such a dropped multi-variable literal is kept and tested at `check`
+  against the single-variable bounds; one they entail (`n ≥ 1, w ≥ 0`) loses
+  nothing and no longer arms the backstop, and case 98 is `sat` again with the
+  15 kept. No choice gives a wrong answer.
 - **Under a binder**, a product that mentions a bound variable gets nothing:
   its bound follows from the operands' guards, which are in scope. An opaque
   `Nat`/`WNat`-valued application (a function result, a selector, a `match`
   field) that mentions a bound variable cannot have its bound hoisted either,
-  and there nothing else states it, so the goal is lowered over a weaker
-  theory. The lowering flags it (`Lowered::bound_skipped`), and every
-  consumer (the `adsmtc` driver, `lukb_solve`, `lower_solve`) turns that goal's
-  `sat` into `unknown`; a flagged hypothesis does so for every goal. `unsat`
-  stands. An application under a binder that mentions none of the binder's
-  variables is closed and gets its bound like one at top level.
+  and there nothing else states it. Since 2026-12-06 (A5) the lowering states
+  it for the SYMBOL, once, as a range axiom (`Lowered::range_axioms`):
+  `∀d. sel(d) ≥ lo` for a selector (unguarded — a kernel selector is a total
+  postulate) and `∀x̄. (⋀ xᵢ ≥ loᵢ for each Nat/WNat parameter) ⇒ f(x̄) ≥ lo`
+  for a function. Every consumer asserts them with the hypotheses. Only an
+  application for whose head no axiom can be built is still flagged
+  (`Lowered::bound_skipped`), and its goal's `sat` still becomes `unknown`.
+  The axioms decide `unsat`s that need the bound (`forall y: P. v(y) != 0`);
+  they do not yet bring back the `sat`s the flag cost, because the native
+  engine abstains on any arithmetic atom over an application (an interface
+  variable whose arrangement with EUF it does not check) — a closed
+  `const p: P / goal: v(p) != 1` is `unknown` for the same reason. An
+  application under a binder that mentions none of the binder's variables is
+  closed and gets its bound like one at top level.
 
 `nat2real`/`wnat2real` are **kernel definitions**, not postulates:
 `nat2real := λx:Nat. int2real (nat2int x)` and the `WNat` one through
@@ -1278,3 +1291,11 @@ Lean as `(Int.cast x : Real)` with Mathlib's `Real` (core Lean has none, so
 such a file imports `Mathlib.Data.Real.Basic`), Rocq as `IZR`, Isabelle as
 `real_of_int` under `Complex_Main`. Integer and real literals are emitted at
 their sort in all three.
+
+The bounds the lowering adds — positivity of constants, closed sum/product
+bounds, range axioms and their quantifier instances — reach a certificate as
+`Assume` premises like the program's hypotheses, but marked
+(`Certificate::conventions`): the trust header counts them as
+LOWERING-CONVENTION premises, apart from user assumptions, and the emitters
+label them (owner decision Q5: positivity stays a lowering convention, tagged
+as such).

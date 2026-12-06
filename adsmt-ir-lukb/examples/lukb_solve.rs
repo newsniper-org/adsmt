@@ -92,12 +92,16 @@ fn solve(src: &str) -> (&'static str, String) {
             return ("unknown", "engine rejected a datatype decl".to_owned());
         }
     }
-    // `extra_hyps` of BOTH calls are assumptions (free `Nat`/`WNat` positivity).
+    // `extra_hyps` and `range_axioms` of BOTH calls are assumptions (the
+    // `Nat`/`WNat` positivity the lowering adds). The range axioms of the two
+    // calls are alpha-equivalent copies; asserting both is harmless here.
     let assumptions: Vec<_> = hyps
         .goals
         .iter()
         .chain(hyps.extra_hyps.iter())
         .chain(goals.extra_hyps.iter())
+        .chain(hyps.range_axioms.iter())
+        .chain(goals.range_axioms.iter())
         .cloned()
         .collect();
     let mut all_unsat = true;

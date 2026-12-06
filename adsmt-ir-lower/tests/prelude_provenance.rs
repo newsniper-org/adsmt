@@ -31,7 +31,7 @@ use adsmt_ir_lower::lower;
 use adsmt_ir_smtlib::elaborate;
 
 /// The real pipeline, as `examples/lower_solve.rs` runs it: goals AND the
-/// lowering's `extra_hyps` are asserted, and a lowered query that skipped a
+/// lowering's `extra_hyps` and `range_axioms` are asserted, and a lowered query that skipped a
 /// lower bound cannot report `sat`.
 fn verdict(src: &str) -> &'static str {
     let Ok(e) = elaborate(src) else { return "face-error" };
@@ -43,7 +43,7 @@ fn verdict(src: &str) -> &'static str {
             return "unknown";
         }
     }
-    for g in lowered.goals.iter().chain(lowered.extra_hyps.iter()) {
+    for g in lowered.goals.iter().chain(lowered.extra_hyps.iter()).chain(lowered.range_axioms.iter()) {
         s.assert(g.clone());
     }
     match s.check_sat() {
@@ -234,7 +234,7 @@ fn the_real_prelude_is_still_interpreted_also_after_a_bank_round_trip() {
         assert!(shown.contains("\"+\""), "{label}: `Nat.add` is `+`: {shown}");
         assert!(!l.extra_hyps.is_empty(), "{label}: the carrier bound is asserted");
         let mut s = Solver::new();
-        for g in l.goals.iter().chain(l.extra_hyps.iter()) {
+        for g in l.goals.iter().chain(l.extra_hyps.iter()).chain(l.range_axioms.iter()) {
             s.assert(g.clone());
         }
         assert!(matches!(s.check_sat(), SatResult::Unsat { .. }), "{label}: commutativity of `+`");

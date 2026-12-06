@@ -324,6 +324,10 @@ pub struct Solver {
     /// assembled. `None` when the caller never said which assertion is
     /// the goal.
     goal_negation: Option<Term>,
+    /// Quantifier instances (and residual quantifiers) derived, during the
+    /// current `check_sat`, from a convention quantifier — a convention's
+    /// consequence is a convention too. Reset per `check_sat`.
+    convention_instances: std::collections::HashSet<Term>,
     proof_mode: ProofMode,
     /// §3.5.B/C — cached CDCL scope-0 snapshot loaded from a
     /// `.luart-cdcl` v1 artefact via [`Self::with_aot_cdcl`].
@@ -448,6 +452,7 @@ impl Default for Solver {
             abduction_state: AbductionState::new(),
             cert_builder: CertBuilder::new(),
             goal_negation: None,
+            convention_instances: std::collections::HashSet::new(),
             // v0.15: default to recording certificates. Callers
             // that don't need them can opt out with
             // `.with_proof_mode(ProofMode::None)` to skip the
@@ -1719,6 +1724,27 @@ impl Solver {
         self.assert_with_polarity(goal, false);
     }
 
+    /// Assert `t` (positively) and record it as a **lowering convention**: a
+    /// fact the caller's lowering added to stay faithful to its source
+    /// language (the lu-kb `Nat`/`WNat` refinement bounds), not one the
+    /// program stated. Solving is unaffected; an `unsat` certificate lists
+    /// the `Assume` steps of these literals — and of their quantifier
+    /// instances — in [`adsmt_cert::Certificate::conventions`].
+    pub fn assert_convention(&mut self, t: Term) {
+        let (ft, fp) = self.stored_form(t, true);
+        let scope = self.scopes.last_mut().expect("base scope");
+        scope.conventions.push((ft.clone(), fp));
+        scope.assert_at(ft, fp, None);
+    }
+
+    /// Is the stored literal `(t, p)` a lowering convention (asserted by
+    /// [`Self::assert_convention`] in a live scope, or derived from one in
+    /// the current check)?
+    fn is_convention_literal(&self, t: &Term, p: bool) -> bool {
+        (p && self.convention_instances.contains(t))
+            || self.scopes.iter().any(|sc| sc.conventions.iter().any(|(ct, cp)| *cp == p && ct == t))
+    }
+
     /// [`Self::assert_goal_negation`] with a source position.
     pub fn assert_goal_negation_at(&mut self, goal: Term, loc: adsmt_cert::SourceLoc) {
         // Same canonicalisation as `assert_goal_negation` — see there.
@@ -1886,29 +1912,35 @@ impl Solver {
         polarity: bool,
         loc: Option<adsmt_cert::SourceLoc>,
     ) {
-        let t = self.normalize_selectors(&t);
-        let t = Self::normalize_arith(&t);
-        let (final_term, final_polarity) =
-            if adsmt_quant::skolemize::contains_quantifier(&t) {
-                let oriented = if polarity {
-                    t
-                } else {
-                    Term::mk_not(t).expect("Bool")
-                };
-                // Again AFTER NNF + Skolemization: skolemizing `¬∀x. g(x+0) = g(x)`
-                // introduces `g(sk + 0) ≠ g(sk)`-shaped terms the first pass could
-                // not see (a Skolem function of outer binders is an atom).
-                (
-                    Self::normalize_arith(&adsmt_quant::normalize_for_engine(&oriented)),
-                    true,
-                )
-            } else {
-                (t, polarity)
-            };
+        let (final_term, final_polarity) = self.stored_form(t, polarity);
         self.scopes
             .last_mut()
             .expect("base scope")
             .assert_at(final_term, final_polarity, loc);
+    }
+
+    /// The `(term, polarity)` literal an assertion of `t` at `polarity` is
+    /// stored as: selectors and linear arithmetic canonicalised, and a
+    /// quantified assertion oriented, NNF'd and Skolemized.
+    fn stored_form(&self, t: Term, polarity: bool) -> (Term, bool) {
+        let t = self.normalize_selectors(&t);
+        let t = Self::normalize_arith(&t);
+        if adsmt_quant::skolemize::contains_quantifier(&t) {
+            let oriented = if polarity {
+                t
+            } else {
+                Term::mk_not(t).expect("Bool")
+            };
+            // Again AFTER NNF + Skolemization: skolemizing `¬∀x. g(x+0) = g(x)`
+            // introduces `g(sk + 0) ≠ g(sk)`-shaped terms the first pass could
+            // not see (a Skolem function of outer binders is an atom).
+            (
+                Self::normalize_arith(&adsmt_quant::normalize_for_engine(&oriented)),
+                true,
+            )
+        } else {
+            (t, polarity)
+        }
     }
 
     pub fn push(&mut self) {
@@ -1932,6 +1964,7 @@ impl Solver {
         self.abduction_state = AbductionState::new();
         self.cert_builder = CertBuilder::new();
         self.goal_negation = None;
+        self.convention_instances.clear();
     }
 
     /// Collected (atom, polarity) literals across every active scope,
@@ -2192,6 +2225,8 @@ impl Solver {
         // `combined` + the `instantiations.len()` fixpoint check
         // both stay deterministic).
         let mut instantiations: IndexSet<Term> = IndexSet::new();
+        // Convention provenance is per check (see `convention_instances`).
+        self.convention_instances.clear();
         // Set when a finite-sort quantifier could not be instantiated at some
         // domain element; a later `sat` must then downgrade to `Unknown`.
         let mut finite_enumeration_incomplete = false;
@@ -2201,6 +2236,9 @@ impl Solver {
         // at most once between two counted rounds.
         let mut round = 0usize;
         let mut lemma_recheck = false;
+        // The reason of the last round's ground abstain, if it abstained (see
+        // the instantiation-after-`Unknown` note in the loop).
+        let mut last_ground_unknown: Option<String> = None;
         loop {
             if lemma_recheck {
                 lemma_recheck = false;
@@ -2220,6 +2258,42 @@ impl Solver {
                 combined.push((inst.clone(), true));
             }
             let outcome = self.check_ground_with_deadline(&combined, deadline);
+            // A ground `Unknown` that is not a deadline still INSTANTIATES the
+            // lowering's CONVENTION quantifiers (`assert_convention`: the
+            // `Nat`/`WNat` range axioms), through the usual tiers. Restricted to those
+            // because the general form — every quantifier, every tier — turned
+            // 25 ms abstains on the verus-fork lu-kb corpus into 1-60 s
+            // searches; with no convention quantifier the abstain returns at
+            // once, as it always did.
+            // The ground layer abstains when it cannot vouch for a model
+            // (an arithmetic atom over an application, kept as a
+            // Nelson-Oppen interface variable whose arrangement with EUF is
+            // unchecked), but the instances are consequences of the
+            // quantifiers either way, and one of them may close an `unsat`
+            // the ground set alone could not: `∀d. sel(d) ≥ 1` against the
+            // negated goal `¬(sel(sk) ≥ 1)` was `unknown` because the loop
+            // stopped at the first ground abstain and never instantiated.
+            // Such a round can end in `unsat` or `unknown`, never `sat`: the
+            // reason is carried and returned wherever `sat` would have been.
+            let ground_unknown = match &outcome {
+                SatResult::Unknown { reason }
+                    if reason != "rlimit exceeded" && !expired(deadline) =>
+                {
+                    Some(reason.clone())
+                }
+                _ => None,
+            };
+            last_ground_unknown = ground_unknown.clone();
+            let outcome = match (outcome, ground_unknown) {
+                (SatResult::Unknown { .. }, Some(_)) => {
+                    SatResult::Sat { model: crate::result::Model::default() }
+                }
+                (o, _) => o,
+            };
+            let sat_or_unknown = |model: crate::result::Model| match &last_ground_unknown {
+                Some(reason) => SatResult::Unknown { reason: reason.clone() },
+                None => SatResult::Sat { model },
+            };
             match outcome {
                 SatResult::Sat { model: ground_model } => {
                     // Try quantifier instantiation; if no new
@@ -2233,14 +2307,25 @@ impl Solver {
                         crate::quant::HOIST_BUDGET,
                     );
                     let (quants, rest) = crate::quant::partition_quantifiers(&hoisted);
+                    // A ground abstain continues only for the lowering's
+                    // convention quantifiers (the range axioms): with none
+                    // among `quants` it ends here exactly as it always did.
+                    let any_conventions =
+                        self.scopes.iter().any(|sc| !sc.conventions.is_empty());
+                    if let Some(reason) = &last_ground_unknown
+                        && !(any_conventions && quants.iter().any(|(v, b)| {
+                            Term::mk_forall(v.clone(), b.clone())
+                                .is_ok_and(|q| self.is_convention_literal(&q, true))
+                        }))
+                    {
+                        return SatResult::Unknown { reason: reason.clone() };
+                    }
                     if quants.is_empty() {
                         if self.add_exhaustiveness_lemmas(&combined, &mut instantiations) {
                             lemma_recheck = true;
                             continue;
                         }
-                        return SatResult::Sat {
-                            model: ground_model,
-                        };
+                        return sat_or_unknown(ground_model);
                     }
                     let universe = crate::quant::collect_universe(&rest);
                     let prev = instantiations.len();
@@ -2250,6 +2335,25 @@ impl Solver {
                                 reason: "rlimit exceeded".to_string(),
                             };
                         }
+                        // Certificate provenance only: the instances a
+                        // lowering-convention quantifier produces this round
+                        // are conventions too (`Certificate::conventions`).
+                        let q_start = instantiations.len();
+                        let conv_q = any_conventions
+                            && Term::mk_forall(var.clone(), body.clone())
+                                .is_ok_and(|q| self.is_convention_literal(&q, true));
+                        // After a ground abstain only CONVENTION quantifiers
+                        // are instantiated (see the note at the loop head).
+                        if last_ground_unknown.is_some() && !conv_q {
+                            continue;
+                        }
+                        let note_conv = |solver: &mut Self, insts: &IndexSet<Term>| {
+                            if conv_q {
+                                for t in insts.iter().skip(q_start) {
+                                    solver.convention_instances.insert(t.clone());
+                                }
+                            }
+                        };
                         // A quantifier over a finite (enumeration) sort is
                         // instantiated over its WHOLE domain, every round —
                         // no E-matching, no budget, no fresh-constant
@@ -2290,6 +2394,7 @@ impl Solver {
                             for inst in crate::quant_conflict::conflict_instantiate(var, body, &rest) {
                                 instantiations.insert(self.normalize_instance(&inst));
                             }
+                            note_conv(self, &instantiations);
                             continue;
                         }
                         let before_tier1 = instantiations.len();
@@ -2339,6 +2444,7 @@ impl Solver {
                                 instantiations.insert(self.normalize_instance(&inst));
                             }
                         }
+                        note_conv(self, &instantiations);
                     }
                     if instantiations.len() == prev {
                         if self.add_exhaustiveness_lemmas(&combined, &mut instantiations) {
@@ -2350,14 +2456,18 @@ impl Solver {
                                 reason: "finite-sort quantifier not fully enumerated".to_string(),
                             };
                         }
-                        return SatResult::Sat {
-                            model: ground_model,
-                        };
+                        return sat_or_unknown(ground_model);
                     }
                     // else loop with the extended assertion set
                 }
                 other => return other,
             }
+        }
+        // A budget exhausted on rounds whose ground check abstained keeps the
+        // abstain: the abductive escalation below is for a quantifier that
+        // stood between a ground MODEL and `sat`, and there was none.
+        if let Some(reason) = last_ground_unknown {
+            return SatResult::Unknown { reason };
         }
         // Tier 4 (v0.19 D.1): budget exhausted → abductive escalation,
         // now run through `minimize` + `rank_candidates` before
@@ -3047,6 +3157,9 @@ impl Solver {
                 // rejects a CONFLICTING id rather than overwriting.
                 let _ = self.cert_builder.set_goal_step(id);
             }
+            if self.is_convention_literal(t, *p) {
+                self.cert_builder.mark_convention(id);
+            }
             assume_ids.push(id);
             hyps.push(phi);
         }
@@ -3106,6 +3219,9 @@ impl Solver {
                 StepBody::Assume(phi.clone()),
                 Sequent { hyps: vec![phi.clone()], concl: phi.clone() },
             );
+            if self.is_convention_literal(&phi, true) {
+                builder.mark_convention(id);
+            }
             assume_ids.push(id);
             hyps.push(phi);
         }

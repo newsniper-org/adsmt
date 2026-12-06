@@ -21,6 +21,10 @@ pub struct Scope {
     /// Parallel to `literals`. `source_locs[i]` is `Some(loc)` iff
     /// the matching `literals[i]` was asserted via [`Scope::assert_at`].
     pub source_locs: Vec<Option<SourceLoc>>,
+    /// Literals of this scope asserted as LOWERING CONVENTIONS (in their
+    /// stored form) — see `Solver::assert_convention`. Provenance only: they
+    /// are in `literals` like any other assertion.
+    pub conventions: Vec<(Term, bool)>,
 }
 
 impl Scope {

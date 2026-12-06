@@ -49,7 +49,8 @@ fn decide(env: &Env, goals: &[Term]) -> &'static str {
         return "unknown"; // Unlowerable subterm ⇒ whole-query abstain
     };
     // A goal lowered with a skipped lower bound (a `Nat`/`WNat` application
-    // under a binder) is over a WEAKER theory: its `unsat` stands, its `sat`
+    // under a binder for whose head no range axiom could be built) is over a
+    // WEAKER theory: its `unsat` stands, its `sat`
     // does not (see `Lowered::bound_skipped`).
     let sat_unreliable = lowered.bound_skipped_any();
     let mut s = Solver::new();
@@ -58,10 +59,12 @@ fn decide(env: &Env, goals: &[Term]) -> &'static str {
             return "unknown";
         }
     }
-    // `extra_hyps` are assumptions the lowering had to add (free `Nat`/`WNat`
-    // positivity). Everything here is asserted anyway, so chaining them is
-    // exactly what this did before they had their own field.
-    for g in lowered.goals.into_iter().chain(lowered.extra_hyps) {
+    // `extra_hyps` and `range_axioms` are assumptions the lowering had to add
+    // (`Nat`/`WNat` positivity of constants and closed terms; the per-symbol
+    // bound of a selector or function applied under a binder). Everything here
+    // is asserted anyway, so chaining them is exactly what this did before
+    // they had their own fields.
+    for g in lowered.goals.into_iter().chain(lowered.extra_hyps).chain(lowered.range_axioms) {
         s.assert(g);
     }
     match s.check_sat() {

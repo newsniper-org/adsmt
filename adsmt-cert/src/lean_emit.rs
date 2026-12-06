@@ -276,6 +276,20 @@ fn emit_result(
 ) {
     let binders: String = hyps.iter().map(|(n, p)| format!(" ({n} : {p})")).collect();
     let args: String = hyps.iter().map(|(n, _)| format!(" {n}")).collect();
+    // Premises the lowering asserted (`Certificate::conventions`) are still
+    // premises — binders like the rest — but a reader is told which ones
+    // they are: the program did not write them.
+    let conv = crate::prover_emit::common::convention_premises(cert);
+    if !conv.is_empty() {
+        let names: Vec<String> = conv.iter().map(|id| format!("s{}", id.0)).collect();
+        writeln!(
+            out,
+            "\n-- Lowering-convention premises (Nat/WNat bounds asserted by the \
+lowering, not by the program): {}",
+            names.join(", ")
+        )
+        .unwrap();
+    }
     writeln!(
         out,
         "\ntheorem result{binders} : {} := {}",
