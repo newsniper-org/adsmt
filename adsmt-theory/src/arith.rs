@@ -1490,6 +1490,214 @@ pub fn canonical_linear(t: &Term) -> Option<Term> {
     })
 }
 
+/// [`canonical_linear`] for an INTEGER arithmetic term, with every
+/// non-arithmetic sub-term treated as an opaque ATOM.
+///
+/// `canonical_linear` understands variables and literals only, so
+/// `f(a) + 0`, `f(a) - f(a)` or `sk(y) + 0` (a Skolem function under a
+/// binder) are left alone — and a quantifier instance such as
+/// `g(f(c) + 0)`, obtained by instantiating `∀x. g(x + 0) = g(x)` at a
+/// universe term `f(c)`, stays structurally distinct from `g(f(c))`. Here
+/// any sub-term that is not `+`, `-`, a constant-factor `*`, or a foldable
+/// ground `div`/`mod`/`abs` is an atom: an uninterpreted application, a
+/// constant, a variable (bound or free — a bound variable is just another
+/// atom), a non-linear product, an `ite`. Atoms are first passed through
+/// `norm_atom` (the caller normalises INSIDE them), then the sum is rebuilt
+/// in a fixed order — variables by name, other atoms by their printed form —
+/// so equal linear forms intern to the identical term.
+///
+/// Only an `Int`-typed term whose head is an arithmetic operator is touched;
+/// anything else returns `None`. Every atom must itself be `Int`-typed. Two
+/// distinct atoms with the same ordering key, or an `i128` overflow, also
+/// give `None`: the caller then falls back, never merges what it cannot tell
+/// apart.
+///
+/// The rewrite is an equality of integer terms (associativity, commutativity,
+/// distributivity by constants, `0`/`1` identities, ground folding), so it
+/// preserves every model.
+pub fn canonical_linear_int_atoms(
+    t: &Term,
+    norm_atom: &mut dyn FnMut(&Term) -> Term,
+) -> Option<Term> {
+    let ty = t.type_of();
+    if ty != adsmt_core::Type::const_("Int", adsmt_core::Kind::Type) {
+        return None;
+    }
+    if !is_int_arith_head(t) {
+        return None;
+    }
+    let mut atoms: BTreeMap<String, (Term, i128)> = BTreeMap::new();
+    let konst = lin_atoms(t, 1, &ty, &mut atoms, norm_atom)?;
+    let mut out: Option<Term> = None;
+    for (_, (a, c)) in atoms {
+        if c == 0 {
+            continue;
+        }
+        let scaled = if c == 1 {
+            a
+        } else {
+            Term::app(Term::app(int_op("*", &ty), int_num(c, &ty)?).ok()?, a).ok()?
+        };
+        out = Some(match out {
+            None => scaled,
+            Some(acc) => Term::app(Term::app(int_op("+", &ty), acc).ok()?, scaled).ok()?,
+        });
+    }
+    Some(match out {
+        None => int_num(konst, &ty)?,
+        Some(acc) if konst == 0 => acc,
+        Some(acc) => Term::app(Term::app(int_op("+", &ty), acc).ok()?, int_num(konst, &ty)?).ok()?,
+    })
+}
+
+/// The coefficient of `atom` in the integer term `t`, read as a linear sum
+/// over opaque atoms (the decomposition [`canonical_linear_int_atoms`] uses,
+/// atoms taken as they are). `Some(0)` if `atom` is not one of the summands.
+/// `None` if `t` is not `Int`, overflows, or `atom` also occurs INSIDE some
+/// other atom (then `t` is not linear in it).
+pub fn int_linear_coefficient(t: &Term, atom: &Term) -> Option<i128> {
+    let ty = t.type_of();
+    if ty != adsmt_core::Type::const_("Int", adsmt_core::Kind::Type) {
+        return None;
+    }
+    let mut atoms: BTreeMap<String, (Term, i128)> = BTreeMap::new();
+    lin_atoms(t, 1, &ty, &mut atoms, &mut |a: &Term| a.clone())?;
+    let mut coeff = 0i128;
+    for (a, c) in atoms.values() {
+        if a == atom {
+            coeff = *c;
+        } else if contains_subterm(a, atom) {
+            return None;
+        }
+    }
+    Some(coeff)
+}
+
+fn contains_subterm(t: &Term, sub: &Term) -> bool {
+    if t == sub {
+        return true;
+    }
+    match t.kind() {
+        TermInner::App(f, x) => contains_subterm(f, sub) || contains_subterm(x, sub),
+        TermInner::Lam(_, b) => contains_subterm(b, sub),
+        _ => false,
+    }
+}
+
+/// Is `t` headed by an operator [`canonical_linear_int_atoms`] interprets?
+fn is_int_arith_head(t: &Term) -> bool {
+    if let TermInner::App(h, _) = t.kind()
+        && let TermInner::Const(c) = h.kind()
+        && c.name == "abs"
+    {
+        return true;
+    }
+    let TermInner::App(outer, _) = t.kind() else { return false };
+    let TermInner::App(head, _) = outer.kind() else { return false };
+    let TermInner::Const(c) = head.kind() else { return false };
+    matches!(c.name.as_str(), "+" | "-" | "*" | "div" | "mod")
+}
+
+/// Accumulate `scale · t` into `atoms`; returns `scale ·` (the constant part).
+fn lin_atoms(
+    t: &Term,
+    scale: i128,
+    ty: &adsmt_core::Type,
+    atoms: &mut BTreeMap<String, (Term, i128)>,
+    norm_atom: &mut dyn FnMut(&Term) -> Term,
+) -> Option<i128> {
+    if let Some(k) = LinArith::int_lit(t) {
+        return k.checked_mul(scale);
+    }
+    if is_int_arith_head(t) && t.type_of() == *ty {
+        // `+` / `-`.
+        if let TermInner::App(outer, b) = t.kind()
+            && let TermInner::App(head, a) = outer.kind()
+            && let TermInner::Const(c) = head.kind()
+        {
+            match c.name.as_str() {
+                "+" | "-" => {
+                    let ka = lin_atoms(a, scale, ty, atoms, norm_atom)?;
+                    let sb = if c.name == "-" { scale.checked_neg()? } else { scale };
+                    let kb = lin_atoms(b, sb, ty, atoms, norm_atom)?;
+                    return ka.checked_add(kb);
+                }
+                "*" => {
+                    // Linear only when one factor is a constant. Probe each
+                    // side into a scratch map first so a non-linear product
+                    // falls through to being an atom, untouched by halves.
+                    let mut ma = BTreeMap::new();
+                    let ka = lin_atoms(a, 1, ty, &mut ma, norm_atom)?;
+                    let mut mb = BTreeMap::new();
+                    let kb = lin_atoms(b, 1, ty, &mut mb, norm_atom)?;
+                    let (m, k, s) = if ma.values().all(|(_, c)| *c == 0) {
+                        (mb, kb, ka)
+                    } else if mb.values().all(|(_, c)| *c == 0) {
+                        (ma, ka, kb)
+                    } else {
+                        return add_atom(t, scale, ty, atoms, norm_atom);
+                    };
+                    let factor = s.checked_mul(scale)?;
+                    for (key, (a, c)) in m {
+                        merge_atom(atoms, key, a, c.checked_mul(factor)?)?;
+                    }
+                    return k.checked_mul(factor);
+                }
+                _ => {}
+            }
+        }
+        // Ground `div` / `mod` / `abs`: fold exactly as `linearize` does
+        // (overflow ⇒ give up on the whole term, as it would).
+        match LinArith::linearize_status(t) {
+            Ok(Some((m, k))) if m.is_empty() => return k.checked_mul(scale),
+            Err(()) => return None,
+            _ => {}
+        }
+    }
+    add_atom(t, scale, ty, atoms, norm_atom)
+}
+
+fn add_atom(
+    t: &Term,
+    scale: i128,
+    ty: &adsmt_core::Type,
+    atoms: &mut BTreeMap<String, (Term, i128)>,
+    norm_atom: &mut dyn FnMut(&Term) -> Term,
+) -> Option<i128> {
+    if t.type_of() != *ty {
+        return None;
+    }
+    let a = norm_atom(t);
+    let key = match a.kind() {
+        TermInner::Var(v) => v.name.clone(),
+        _ => a.to_string(),
+    };
+    merge_atom(atoms, key, a, scale)?;
+    Some(0)
+}
+
+fn merge_atom(
+    atoms: &mut BTreeMap<String, (Term, i128)>,
+    key: String,
+    a: Term,
+    c: i128,
+) -> Option<()> {
+    match atoms.get_mut(&key) {
+        Some((prev, pc)) => {
+            // Same key, different term: we cannot order them canonically,
+            // and merging them would equate distinct terms. Give up.
+            if *prev != a {
+                return None;
+            }
+            *pc = pc.checked_add(c)?;
+        }
+        None => {
+            atoms.insert(key, (a, c));
+        }
+    }
+    Some(())
+}
+
 /// The binary arithmetic operator `name`, typed for `ty`.
 fn int_op(name: &str, ty: &adsmt_core::Type) -> Term {
     let bin = adsmt_core::Type::fun(ty.clone(), ty.clone())
@@ -3445,6 +3653,64 @@ mod tests {
         // an uninterpreted application is not linear
         let f = Term::var("f", Type::fun(int_ty(), int_ty()).unwrap());
         assert_eq!(super::canonical_linear(&Term::app(f, n).unwrap()), None);
+    }
+
+    fn canon_atoms(t: &Term) -> Option<Term> {
+        super::canonical_linear_int_atoms(t, &mut |a: &Term| a.clone())
+    }
+
+    /// Non-arithmetic integer sub-terms are atoms: `f(n) + 0`, `0 + f(n)` and
+    /// `1 * f(n)` are one term, `f(n) - f(n)` is `0`.
+    #[test]
+    fn canonical_linear_int_atoms_treats_applications_as_atoms() {
+        let n = Term::var("n", int_ty());
+        let f = Term::var("f", Type::fun(int_ty(), int_ty()).unwrap());
+        let fnn = Term::app(f, n).unwrap();
+        let zero = Term::const_("0", int_ty());
+        let one = Term::const_("1", int_ty());
+        let a = canon_atoms(&binop("+", fnn.clone(), zero.clone())).unwrap();
+        assert_eq!(a, fnn);
+        assert_eq!(canon_atoms(&binop("+", zero.clone(), fnn.clone())).unwrap(), fnn);
+        assert_eq!(canon_atoms(&binop("*", one, fnn.clone())).unwrap(), fnn);
+        assert_eq!(
+            canon_atoms(&binop("-", fnn.clone(), fnn.clone())).unwrap(),
+            Term::const_("int:0", int_ty())
+        );
+        // A bare application is not an arithmetic head: left to the caller.
+        assert_eq!(canon_atoms(&fnn), None);
+    }
+
+    /// Distinct atoms stay distinct, and a non-linear product is one atom.
+    #[test]
+    fn canonical_linear_int_atoms_keeps_distinct_atoms_apart() {
+        let n = Term::var("n", int_ty());
+        let m = Term::var("m", int_ty());
+        let f = Term::var("f", Type::fun(int_ty(), int_ty()).unwrap());
+        let g = Term::var("g", Type::fun(int_ty(), int_ty()).unwrap());
+        let fnn = Term::app(f, n.clone()).unwrap();
+        let gn = Term::app(g, n.clone()).unwrap();
+        let zero = Term::const_("0", int_ty());
+        assert_ne!(
+            canon_atoms(&binop("+", fnn.clone(), zero.clone())),
+            canon_atoms(&binop("+", gn, zero.clone()))
+        );
+        let nm = binop("*", n.clone(), m.clone());
+        assert_eq!(canon_atoms(&binop("+", nm.clone(), zero)).unwrap(), nm);
+        // `f(n) + f(n)` is `2 * f(n)`, not `f(n)`.
+        let two_f = canon_atoms(&binop("+", fnn.clone(), fnn.clone())).unwrap();
+        assert_ne!(two_f, fnn);
+        assert_eq!(
+            two_f,
+            binop("*", Term::const_("int:2", int_ty()), fnn)
+        );
+    }
+
+    /// A `Var` and a `Const` that print alike must not be merged.
+    #[test]
+    fn canonical_linear_int_atoms_refuses_key_collisions() {
+        let xv = Term::var("x", int_ty());
+        let xc = Term::const_("x", int_ty());
+        assert_eq!(canon_atoms(&binop("+", xv, xc)), None);
     }
 
     #[test]

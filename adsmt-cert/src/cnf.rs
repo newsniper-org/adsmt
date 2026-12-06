@@ -494,6 +494,16 @@ fn literals_of_disjunct(t: &Term, polarity: bool, ctx: &mut Tseitin) -> Option<V
             // negated aux literal.
             return Some(encoded_to_disjunct_lits(encode(t, ctx)?, false));
         }
+        // The constants, as in the positive branch. Without these `¬true`
+        // became the literal `¬(atom "true")` over a FREE atom, so
+        // `(or (not true) (not true))` — false — was satisfied by assigning
+        // the atom `true` to false: a fabricated `sat`.
+        if t.is_true_const() {
+            return Some(Vec::new());
+        }
+        if t.is_false_const() {
+            return Some(vec![Lit::pos(Term::true_const())]);
+        }
         Some(vec![Lit::neg(t.clone())])
     }
 }
@@ -506,6 +516,25 @@ mod tests {
     fn p() -> Term { Term::var("p", Type::bool_()) }
     fn q() -> Term { Term::var("q", Type::bool_()) }
     fn r() -> Term { Term::var("r", Type::bool_()) }
+
+    /// `¬true` in a disjunct contributes nothing and `¬false` makes the
+    /// clause a tautology — the constant is never left as a free atom.
+    #[test]
+    fn negated_constants_in_a_disjunct_are_folded() {
+        let nt = Term::mk_not(Term::true_const()).unwrap();
+        let cs = flatten_to_clauses(&Term::mk_or(nt.clone(), nt).unwrap()).unwrap();
+        assert!(cs.len() == 1 && cs[0].is_empty(), "(or (not true) (not true)) is false: {cs:?}");
+        let cs = flatten_to_clauses(
+            &Term::mk_or(Term::mk_not(Term::true_const()).unwrap(), p()).unwrap(),
+        )
+        .unwrap();
+        assert!(cs.len() == 1 && cs[0].len() == 1 && cs[0][0].polarity && cs[0][0].atom == p(), "{cs:?}");
+        let cs = flatten_to_clauses(
+            &Term::mk_or(Term::mk_not(Term::false_const()).unwrap(), p()).unwrap(),
+        )
+        .unwrap();
+        assert!(cs.iter().all(|c| c.iter().any(|l| l.polarity && l.atom.is_true_const())));
+    }
 
     #[test]
     fn atom_is_unit_clause() {

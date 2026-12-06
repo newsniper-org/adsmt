@@ -284,6 +284,10 @@ impl crate::cdcl::CdclEventSink for CdclTracerSink<'_> {
     }
 }
 
+/// Upper bound on the instances one finite-sort quantifier prefix is
+/// expanded into in a single round (see `Solver::finite_instances`).
+const FINITE_PRODUCT_CAP: usize = 4096;
+
 pub struct Solver {
     scopes: Vec<Scope>,
     theories: Combination,
@@ -299,6 +303,17 @@ pub struct Solver {
     /// rewrite only fires when the argument is a *known* constructor
     /// application (otherwise the tester stays uninterpreted).
     datatype_ctors: std::collections::HashSet<String>,
+    /// Finite (enumeration) sorts → their constructor constants, in
+    /// declaration order. Populated by [`Solver::declare_datatype`] for a
+    /// monomorphic datatype whose constructors are ALL nullary; such a sort
+    /// has exactly these elements (constructors are pairwise distinct and
+    /// exhaustive). The quantifier loop instantiates every `∀x:S` over the
+    /// whole domain and adds the exhaustiveness lemma `t = C₁ ∨ … ∨ Cₙ` for
+    /// every ground `S`-term, which makes "no new instances" a genuine
+    /// model check for these sorts. A datatype with an argument-bearing or
+    /// parametric constructor is never recorded here (infinite, or not
+    /// known finite).
+    finite_domains: std::collections::HashMap<adsmt_core::Type, Vec<Term>>,
     abducibles: AbducibleSet,
     abduction_state: AbductionState,
     cert_builder: CertBuilder,
@@ -428,6 +443,7 @@ impl Default for Solver {
             datatype_selectors: std::collections::HashMap::new(),
             datatype_testers: std::collections::HashMap::new(),
             datatype_ctors: std::collections::HashSet::new(),
+            finite_domains: std::collections::HashMap::new(),
             abducibles: AbducibleSet::new(),
             abduction_state: AbductionState::new(),
             cert_builder: CertBuilder::new(),
@@ -1610,6 +1626,25 @@ impl Solver {
                 }
             }
         }
+        // A pure enumeration sort: record its whole domain. Checked here
+        // rather than trusting `is_finite` alone — a parametric decl or one
+        // whose arities disagree with its constructor list is NOT treated as
+        // finite (that would make the quantifier loop claim a complete
+        // enumeration it did not do).
+        if decl.is_finite
+            && decl.params.is_empty()
+            && !decl.constructors.is_empty()
+            && decl.arities.len() == decl.constructors.len()
+            && decl.arities.iter().all(|&a| a == 0)
+        {
+            let ty = adsmt_core::Type::const_(&decl.sort_name, adsmt_core::Kind::Type);
+            let elems = decl
+                .constructors
+                .iter()
+                .map(|c| Term::const_(c, ty.clone()))
+                .collect();
+            self.finite_domains.insert(ty, elems);
+        }
         for t in self.theories.theories_mut() {
             if t.name() != "Datatypes" { continue; }
             if let Some(any) = t.as_any_mut()
@@ -1753,6 +1788,15 @@ impl Solver {
         }
     }
 
+    /// The assert-path canonicalisation (selectors, then linear arithmetic),
+    /// applied to a quantifier instance before it joins the assertion set.
+    /// Substitution can rebuild exactly the shapes the assert path removed:
+    /// `∀x. P(x + 1)` at the universe term `n + -1` is `P((n + -1) + 1)`,
+    /// which UF would not equate with `P(n)`.
+    fn normalize_instance(&self, t: &Term) -> Term {
+        Self::normalize_arith(&self.normalize_selectors(t))
+    }
+
     /// Rewrite every linear-arithmetic sub-term to its canonical
     /// `Σ cᵢ·xᵢ + c` form.
     ///
@@ -1773,22 +1817,64 @@ impl Solver {
     /// Applied to every sub-term, so a canonical shape nested inside an
     /// uninterpreted application (`f (n + 0)`) is normalised too — that is
     /// what makes congruence see `f (n + 0)` and `f n` as one term.
+    ///
+    /// Integer sums are canonicalised with every non-arithmetic sub-term as an
+    /// opaque atom ([`adsmt_theory::arith::canonical_linear_int_atoms`]), so
+    /// `f(a) + 0`, `sk(y) + 0` and a quantifier instance `g(f(c) + 0)` collapse
+    /// too, not just sums of variables. The walk descends under binders: a
+    /// bound variable is just another atom, nothing moves across its binder,
+    /// and the rebuild is structural, so shadowing is preserved.
     fn normalize_arith(t: &Term) -> Term {
-        // Whole term first: if it linearises, that IS the answer and there is
-        // nothing below worth walking.
+        // Whole term first: if it linearises, that IS the answer — its atoms
+        // were normalised on the way in, and there is nothing else below.
+        if let Some(c) = adsmt_theory::arith::canonical_linear_int_atoms(
+            t,
+            &mut |a: &Term| Self::normalize_arith_children(a),
+        ) {
+            return c;
+        }
         if let Some(c) = adsmt_theory::arith::canonical_linear(t) {
             return c;
         }
+        Self::normalize_arith_children(t)
+    }
+
+    /// [`Self::normalize_arith`] applied to the immediate sub-terms of `t`.
+    ///
+    /// An equation whose two sides canonicalise to the SAME term is folded to
+    /// `true` (reflexivity). Canonicalisation produces exactly these —
+    /// `g(x + 0) = g(x)` becomes `g(x) = g(x)` — and leaving the atom in place
+    /// hands it to a theory that may not interpret it (an integer equation
+    /// between two applications is not LIA's, and its drop path then abstains)
+    /// when it is simply true.
+    fn normalize_arith_children(t: &Term) -> Term {
         match t.kind() {
             TermInner::App(f, x) => {
                 let nf = Self::normalize_arith(f);
                 let nx = Self::normalize_arith(x);
+                if let TermInner::App(eq, lhs) = nf.kind()
+                    && let TermInner::Const(c) = eq.kind()
+                    && c.name == "="
+                    && *lhs == nx
+                {
+                    return Term::true_const();
+                }
+                if nf == *f && nx == *x {
+                    return t.clone();
+                }
                 match Term::app(nf, nx) {
                     Ok(a) => a,
                     // Rebuilding cannot change typing, but never trade a
                     // well-formed term for a panic.
                     Err(_) => t.clone(),
                 }
+            }
+            TermInner::Lam(v, body) => {
+                let nb = Self::normalize_arith(body);
+                if nb == *body {
+                    return t.clone();
+                }
+                Term::lam((**v).clone(), nb)
             }
             _ => t.clone(),
         }
@@ -1809,7 +1895,13 @@ impl Solver {
                 } else {
                     Term::mk_not(t).expect("Bool")
                 };
-                (adsmt_quant::normalize_for_engine(&oriented), true)
+                // Again AFTER NNF + Skolemization: skolemizing `¬∀x. g(x+0) = g(x)`
+                // introduces `g(sk + 0) ≠ g(sk)`-shaped terms the first pass could
+                // not see (a Skolem function of outer binders is an atom).
+                (
+                    Self::normalize_arith(&adsmt_quant::normalize_for_engine(&oriented)),
+                    true,
+                )
             } else {
                 (t, polarity)
             };
@@ -2100,7 +2192,24 @@ impl Solver {
         // `combined` + the `instantiations.len()` fixpoint check
         // both stay deterministic).
         let mut instantiations: IndexSet<Term> = IndexSet::new();
-        for _round in 0..QUANTIFIER_ROUNDS {
+        // Set when a finite-sort quantifier could not be instantiated at some
+        // domain element; a later `sat` must then downgrade to `Unknown`.
+        let mut finite_enumeration_incomplete = false;
+        // A re-check that only adds finite-sort exhaustiveness lemmas (see
+        // `add_exhaustiveness_lemmas`) does not consume a quantifier round:
+        // it adds no instance and no new non-constructor term, so it happens
+        // at most once between two counted rounds.
+        let mut round = 0usize;
+        let mut lemma_recheck = false;
+        loop {
+            if lemma_recheck {
+                lemma_recheck = false;
+            } else {
+                if round == QUANTIFIER_ROUNDS {
+                    break;
+                }
+                round += 1;
+            }
             if expired(deadline) {
                 return SatResult::Unknown {
                     reason: "rlimit exceeded".to_string(),
@@ -2125,6 +2234,10 @@ impl Solver {
                     );
                     let (quants, rest) = crate::quant::partition_quantifiers(&hoisted);
                     if quants.is_empty() {
+                        if self.add_exhaustiveness_lemmas(&combined, &mut instantiations) {
+                            lemma_recheck = true;
+                            continue;
+                        }
                         return SatResult::Sat {
                             model: ground_model,
                         };
@@ -2137,22 +2250,81 @@ impl Solver {
                                 reason: "rlimit exceeded".to_string(),
                             };
                         }
+                        // A quantifier over a finite (enumeration) sort is
+                        // instantiated over its WHOLE domain, every round —
+                        // no E-matching, no budget, no fresh-constant
+                        // fallback. Together with the exhaustiveness lemma
+                        // above this makes "no new instances" an actual model
+                        // check for the quantifier: the ground model fixes
+                        // every `D`-term to a constructor, and the body holds
+                        // at every constructor. (Before this the universe
+                        // held only ground SUBTERMS; with no `A`/`B` in the
+                        // input, tier 3 instantiated `∀x∀y. x = y` at one
+                        // fresh constant, the instance was trivially true,
+                        // and the loop answered `sat` to a valid goal's
+                        // negation.)
+                        if self.finite_domains.contains_key(&var.ty) {
+                            // An instance we could not build means the
+                            // enumeration is NOT complete; a `sat` from this
+                            // round would then be unjustified.
+                            match self.finite_instances(var, body) {
+                                Some(insts) => {
+                                    for inst in insts {
+                                        instantiations.insert(self.normalize_instance(&inst));
+                                    }
+                                }
+                                None => finite_enumeration_incomplete = true,
+                            }
+                            // Tiers 1-2 as well: not needed for completeness,
+                            // but an instance at a ground term (`p(c)` from
+                            // `∀x. p(x)`) refutes propositionally where the
+                            // enumeration needs a case split over the
+                            // exhaustiveness lemma — and the native DPLL(T)
+                            // loop is bounded. Tier 3 is subsumed by the
+                            // enumeration (and measured: adding it back over
+                            // the ground terms of the sort cost answers to
+                            // the round budget).
+                            for inst in crate::quant::instantiate_one(var, body, &universe) {
+                                instantiations.insert(self.normalize_instance(&inst));
+                            }
+                            for inst in crate::quant_conflict::conflict_instantiate(var, body, &rest) {
+                                instantiations.insert(self.normalize_instance(&inst));
+                            }
+                            continue;
+                        }
                         let before_tier1 = instantiations.len();
                         // Tier 1: Miller-pattern E-matching.
                         for inst in crate::quant::instantiate_one(var, body, &universe) {
-                            instantiations.insert(inst);
+                            instantiations.insert(self.normalize_instance(&inst));
                         }
+                        // Tier 1b: E-matching MODULO linear arithmetic, when
+                        // the syntactic match found nothing new. The assert
+                        // path canonicalises integer sums, which reorders
+                        // them: `g(v + m)` no longer matches the ground
+                        // `g((g(m) + m) + n)` syntactically, although
+                        // `v := g(m) + n` is exactly the witness. Losing it
+                        // is not just incompleteness — the loop's "no new
+                        // instances ⇒ sat" is not a model check, so a lost
+                        // witness can turn into a wrong `sat` (measured).
+                        let after_tier1 = instantiations.len();
+                        if after_tier1 == before_tier1 {
+                            for inst in self.arith_match_instances(var, body, &universe) {
+                                instantiations.insert(inst);
+                            }
+                        }
+                        let arith_added = instantiations.len() - after_tier1;
                         // Tier 2: conflict-based — pick instantiations
                         // that directly contradict an existing negative
                         // ground assertion.
                         for inst in crate::quant_conflict::conflict_instantiate(var, body, &rest) {
-                            instantiations.insert(inst);
+                            instantiations.insert(self.normalize_instance(&inst));
                         }
                         // Tier 3: bounded enumeration. Fires only when
                         // Tier 1 and Tier 2 produced nothing new for
                         // this quantifier — keeps universe-wide blowup
-                        // off the hot path.
-                        if instantiations.len() == before_tier1 {
+                        // off the hot path. (Tier 1b's instances do not
+                        // count: they are added on top, never instead.)
+                        if instantiations.len() - arith_added == before_tier1 {
                             for inst in adsmt_quant::enumerate::enumerate(
                                 var,
                                 body,
@@ -2164,11 +2336,20 @@ impl Solver {
                                         reason: "rlimit exceeded".to_string(),
                                     };
                                 }
-                                instantiations.insert(inst);
+                                instantiations.insert(self.normalize_instance(&inst));
                             }
                         }
                     }
                     if instantiations.len() == prev {
+                        if self.add_exhaustiveness_lemmas(&combined, &mut instantiations) {
+                            lemma_recheck = true;
+                            continue;
+                        }
+                        if finite_enumeration_incomplete {
+                            return SatResult::Unknown {
+                                reason: "finite-sort quantifier not fully enumerated".to_string(),
+                            };
+                        }
                         return SatResult::Sat {
                             model: ground_model,
                         };
@@ -2221,6 +2402,208 @@ impl Solver {
     /// downstream tests and for future Tier-4 escalation paths
     /// that may want the unbounded shape; the dead-code lint is
     /// silenced accordingly.
+    /// Every instance of `∀var. body` over the finite domain of `var`'s sort.
+    ///
+    /// A directly nested prefix `∀y:D'. …` over further finite sorts is
+    /// expanded in the SAME call (the product of the domains, capped at
+    /// [`FINITE_PRODUCT_CAP`]), so `∃x∃y∃z:D. …` does not need one quantifier
+    /// round per binder — with `QUANTIFIER_ROUNDS = 3` a three-deep prefix
+    /// would otherwise exhaust the budget. Past the cap only the outer levels
+    /// that fit are expanded; the remaining inner quantifiers come back as
+    /// (positive, top-level) `∀` instances and are enumerated next round.
+    ///
+    /// `None` if some substitution failed — the enumeration is then not
+    /// complete and the caller must not conclude `sat`.
+    fn finite_instances(&self, var: &adsmt_core::Var, body: &Term) -> Option<Vec<Term>> {
+        // How many binders of the prefix fit under the cap. Types are not
+        // affected by shadowing, so peeling the un-instantiated body is exact.
+        let mut levels = 0usize;
+        let mut product = 1usize;
+        let (mut cur_ty, mut cur_body) = (var.ty.clone(), body.clone());
+        loop {
+            let Some(dom) = self.finite_domains.get(&cur_ty) else { break };
+            let next = product.saturating_mul(dom.len());
+            if levels > 0 && next > FINITE_PRODUCT_CAP {
+                break;
+            }
+            product = next;
+            levels += 1;
+            match cur_body.dest_forall() {
+                Some((v, b)) => {
+                    cur_ty = v.ty;
+                    cur_body = b;
+                }
+                None => break,
+            }
+        }
+        let mut out = Vec::new();
+        self.finite_expand(var, body, levels, &mut out)?;
+        Some(out)
+    }
+
+    fn finite_expand(
+        &self,
+        var: &adsmt_core::Var,
+        body: &Term,
+        levels: usize,
+        out: &mut Vec<Term>,
+    ) -> Option<()> {
+        let domain = self.finite_domains.get(&var.ty)?;
+        let v_arc = std::sync::Arc::new(var.clone());
+        for elem in domain {
+            let mut sigma = indexmap::IndexMap::new();
+            sigma.insert(v_arc.clone(), elem.clone());
+            let inst = body.subst(&sigma).ok()?;
+            if levels > 1
+                && let Some((v2, b2)) = inst.dest_forall()
+                && self.finite_domains.contains_key(&v2.ty)
+            {
+                self.finite_expand(&v2, &b2, levels - 1, out)?;
+            } else {
+                out.push(inst);
+            }
+        }
+        Some(())
+    }
+
+    /// Tier 1b — instances of `∀var:Int. body` found by matching MODULO
+    /// linear integer arithmetic.
+    ///
+    /// For every application `h(…, a, …)` in `body` whose head is an
+    /// uninterpreted symbol and whose `i`-th argument `a` is an integer sum
+    /// in which `var` occurs once, with coefficient `±1`, at top level
+    /// (`a = c·var + rest`, `var ∉ rest`), and every ground universe term
+    /// `h(…, b, …)` with the same head and arity: `var := c·(b − rest)`,
+    /// which makes the two arguments equal. Computed as the canonical form of
+    /// `c·(b − a) + var`, then occurs-checked. Any instantiation of a
+    /// universal is a sound consequence, so this can only help find an
+    /// existing `unsat`. Capped at [`adsmt_quant::enumerate::DEFAULT_TIER3_BUDGET`].
+    fn arith_match_instances(
+        &self,
+        var: &adsmt_core::Var,
+        body: &Term,
+        universe: &adsmt_quant::ematch::TermUniverse,
+    ) -> Vec<Term> {
+        let int_ty = adsmt_core::Type::const_("Int", adsmt_core::Kind::Type);
+        if var.ty != int_ty {
+            return Vec::new();
+        }
+        let var_t = Term::Var(std::sync::Arc::new(var.clone()));
+        // (head, arity, arg index, arg, coefficient of var)
+        let mut sites: Vec<(Term, usize, usize, Term, i128)> = Vec::new();
+        collect_arith_sites(body, var, &var_t, &int_ty, &mut sites);
+        if sites.is_empty() {
+            return Vec::new();
+        }
+        let op = |name: &str, a: Term, b: Term| -> Option<Term> {
+            let ft = adsmt_core::Type::fun(
+                int_ty.clone(),
+                adsmt_core::Type::fun(int_ty.clone(), int_ty.clone()).ok()?,
+            )
+            .ok()?;
+            Term::app(Term::app(Term::const_(name, ft), a).ok()?, b).ok()
+        };
+        let v_arc = std::sync::Arc::new(var.clone());
+        let mut values: IndexSet<Term> = IndexSet::new();
+        let mut out = Vec::new();
+        for u in universe.iter() {
+            let Some((uhead, uargs)) = decompose_uninterpreted_app(u) else { continue };
+            for (head, arity, idx, arg, c) in &sites {
+                if uhead != *head || uargs.len() != *arity {
+                    continue;
+                }
+                let b = &uargs[*idx];
+                if b.type_of() != int_ty {
+                    continue;
+                }
+                // c·(b − a) + var  ==  c·(b − rest)  since  a = c·var + rest, c = ±1.
+                let Some(diff) = op("-", b.clone(), arg.clone()) else { continue };
+                let scaled = if *c == 1 {
+                    diff
+                } else {
+                    let Some(t) = op("*", Term::const_("int:-1", int_ty.clone()), diff) else {
+                        continue;
+                    };
+                    t
+                };
+                let Some(raw) = op("+", scaled, var_t.clone()) else { continue };
+                let value = Self::normalize_arith(&raw);
+                if occurs_free(&value, var) || !values.insert(value.clone()) {
+                    continue;
+                }
+                let mut sigma = indexmap::IndexMap::new();
+                sigma.insert(v_arc.clone(), value);
+                if let Ok(inst) = body.subst(&sigma) {
+                    out.push(self.normalize_instance(&inst));
+                    if out.len() >= adsmt_quant::enumerate::DEFAULT_TIER3_BUDGET {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Before a `sat` is concluded: add the exhaustiveness lemma
+    /// `t = C₁ ∨ … ∨ Cₙ` for every ground finite-sort term `t` the checked
+    /// assertion set mentions (outside binders). Returns `true` if any lemma
+    /// was NEW — the ground check must then run again before `sat` stands.
+    ///
+    /// Why: every element of an enumeration sort IS one of its constructors,
+    /// but the Datatypes theory has no case split, so a ground model may put
+    /// `c : D` outside `{A, B}` — and then even a complete enumeration of
+    /// `∀x:D` over the constructors is not a model check. Valid in the theory
+    /// of the sort, so it can never fabricate `unsat`. Added lazily (only when
+    /// `sat` is about to be claimed) because eagerly it multiplies the case
+    /// splits the bounded native DPLL(T) loop has to make on the way to an
+    /// `unsat` that does not need it.
+    fn add_exhaustiveness_lemmas(
+        &self,
+        combined: &[(Term, bool)],
+        instantiations: &mut IndexSet<Term>,
+    ) -> bool {
+        if self.finite_domains.is_empty() {
+            return false;
+        }
+        let mut ground_terms = adsmt_quant::ematch::TermUniverse::new();
+        for (t, _) in combined {
+            gather_ground_subterms(t, &mut ground_terms);
+        }
+        let mut added = false;
+        for lemma in self.finite_exhaustiveness_lemmas(&ground_terms) {
+            added |= instantiations.insert(lemma);
+        }
+        added
+    }
+
+    /// The exhaustiveness lemma `t = C₁ ∨ … ∨ Cₙ` for every term `t` of
+    /// `universe` whose sort is a finite (enumeration) sort, except the
+    /// constructors themselves. In `universe` order, so deterministic.
+    fn finite_exhaustiveness_lemmas(&self, universe: &adsmt_quant::ematch::TermUniverse) -> Vec<Term> {
+        let mut out = Vec::new();
+        for t in universe.iter() {
+            let Some(domain) = self.finite_domains.get(&t.type_of()) else { continue };
+            if domain.contains(t) {
+                continue;
+            }
+            let mut disj: Option<Term> = None;
+            for c in domain {
+                let Ok(eq) = Term::mk_eq(t.clone(), c.clone()) else { continue };
+                disj = Some(match disj {
+                    None => eq,
+                    Some(acc) => match Term::mk_or(acc.clone(), eq) {
+                        Ok(o) => o,
+                        Err(_) => acc,
+                    },
+                });
+            }
+            if let Some(d) = disj {
+                out.push(d);
+            }
+        }
+        out
+    }
+
     #[allow(dead_code)]
     fn check_ground(&mut self, lits: &[(Term, bool)]) -> SatResult {
         self.check_ground_with_deadline(lits, None)
@@ -3220,6 +3603,103 @@ fn collect_forced_literals(term: &Term, polarity: bool, out: &mut Vec<(Term, boo
 /// rc.30 (Y4) — decompose `App(App(…Const(name), a₁)…, aₙ)` into
 /// `(name, [a₁, …, aₙ])`; a bare `Const(name)` yields `(name, [])`.
 /// `None` for any other head shape.
+/// Does `v` occur free in `t`?
+fn occurs_free(t: &Term, v: &adsmt_core::Var) -> bool {
+    match t.kind() {
+        TermInner::Var(x) => **x == *v,
+        TermInner::Const(_) => false,
+        TermInner::App(f, x) => occurs_free(f, v) || occurs_free(x, v),
+        TermInner::Lam(b, body) => **b != *v && occurs_free(body, v),
+    }
+}
+
+/// `h a₁ … aₙ` (n ≥ 1) with `h` an UNINTERPRETED symbol — a constant that is
+/// not a built-in operator, or a free variable (the lu-kb lowering spells a
+/// declared `fn` as a variable) — as `(h, [a₁ … aₙ])`.
+fn decompose_uninterpreted_app(t: &Term) -> Option<(Term, Vec<Term>)> {
+    let mut args: Vec<Term> = Vec::new();
+    let mut cur = t.clone();
+    while let TermInner::App(f, x) = cur.kind() {
+        args.push(x.clone());
+        let f = f.clone();
+        cur = f;
+    }
+    if args.is_empty() {
+        return None;
+    }
+    match cur.kind() {
+        TermInner::Const(c) if !is_interpreted_head(&c.name) => {}
+        TermInner::Var(_) => {}
+        _ => return None,
+    }
+    args.reverse();
+    Some((cur, args))
+}
+
+/// Symbols that are interpreted, never a site for [`Solver::arith_match_instances`].
+fn is_interpreted_head(name: &str) -> bool {
+    matches!(
+        name,
+        "+" | "-" | "*" | "/" | "div" | "mod" | "abs" | "=" | "<=" | "<" | ">=" | ">"
+            | "and" | "or" | "not" | "=>" | "ite" | "forall" | "exists" | "to_real"
+            | "to_int" | "is_int"
+    )
+}
+
+/// The pattern sites of tier 1b: `(head, arity, arg index, arg, coeff)` for
+/// every uninterpreted application in `t` (outside a binder that shadows
+/// `var`) with an integer argument linear in `var` with coefficient ±1, `var`
+/// not occurring inside any other atom of that argument.
+fn collect_arith_sites(
+    t: &Term,
+    var: &adsmt_core::Var,
+    var_t: &Term,
+    int_ty: &adsmt_core::Type,
+    out: &mut Vec<(Term, usize, usize, Term, i128)>,
+) {
+    match t.kind() {
+        TermInner::Lam(b, body) => {
+            if **b != *var {
+                collect_arith_sites(body, var, var_t, int_ty, out);
+            }
+        }
+        TermInner::App(f, x) => {
+            if let Some((head, args)) = decompose_uninterpreted_app(t)
+                && !occurs_free(&head, var)
+            {
+                for (i, a) in args.iter().enumerate() {
+                    if a.type_of() != *int_ty || !occurs_free(a, var) {
+                        continue;
+                    }
+                    if let Some(c) = adsmt_theory::arith::int_linear_coefficient(a, var_t)
+                        && (c == 1 || c == -1)
+                    {
+                        out.push((head.clone(), args.len(), i, a.clone(), c));
+                    }
+                }
+            }
+            collect_arith_sites(f, var, var_t, int_ty, out);
+            collect_arith_sites(x, var, var_t, int_ty, out);
+        }
+        _ => {}
+    }
+}
+
+/// Collect the sub-terms of `t` that lie OUTSIDE every binder — the ground
+/// terms an assertion actually mentions. A term under a `λ` may contain the
+/// bound variable; it becomes ground (and is collected) once instantiated.
+fn gather_ground_subterms(t: &Term, u: &mut adsmt_quant::ematch::TermUniverse) {
+    match t.kind() {
+        TermInner::Lam(..) => {}
+        TermInner::App(f, x) => {
+            u.insert(t.clone());
+            gather_ground_subterms(f, u);
+            gather_ground_subterms(x, u);
+        }
+        _ => u.insert(t.clone()),
+    }
+}
+
 fn decompose_app(t: &Term) -> Option<(String, Vec<Term>)> {
     let mut args: Vec<Term> = Vec::new();
     let mut cur = t.clone();
