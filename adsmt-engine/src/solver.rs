@@ -284,6 +284,10 @@ impl crate::cdcl::CdclEventSink for CdclTracerSink<'_> {
     }
 }
 
+/// Upper bound on the instances one finite-sort quantifier prefix is
+/// expanded into in a single round (see `Solver::finite_instances`).
+const FINITE_PRODUCT_CAP: usize = 4096;
+
 pub struct Solver {
     scopes: Vec<Scope>,
     theories: Combination,
@@ -299,6 +303,17 @@ pub struct Solver {
     /// rewrite only fires when the argument is a *known* constructor
     /// application (otherwise the tester stays uninterpreted).
     datatype_ctors: std::collections::HashSet<String>,
+    /// Finite (enumeration) sorts → their constructor constants, in
+    /// declaration order. Populated by [`Solver::declare_datatype`] for a
+    /// monomorphic datatype whose constructors are ALL nullary; such a sort
+    /// has exactly these elements (constructors are pairwise distinct and
+    /// exhaustive). The quantifier loop instantiates every `∀x:S` over the
+    /// whole domain and adds the exhaustiveness lemma `t = C₁ ∨ … ∨ Cₙ` for
+    /// every ground `S`-term, which makes "no new instances" a genuine
+    /// model check for these sorts. A datatype with an argument-bearing or
+    /// parametric constructor is never recorded here (infinite, or not
+    /// known finite).
+    finite_domains: std::collections::HashMap<adsmt_core::Type, Vec<Term>>,
     abducibles: AbducibleSet,
     abduction_state: AbductionState,
     cert_builder: CertBuilder,
@@ -428,6 +443,7 @@ impl Default for Solver {
             datatype_selectors: std::collections::HashMap::new(),
             datatype_testers: std::collections::HashMap::new(),
             datatype_ctors: std::collections::HashSet::new(),
+            finite_domains: std::collections::HashMap::new(),
             abducibles: AbducibleSet::new(),
             abduction_state: AbductionState::new(),
             cert_builder: CertBuilder::new(),
@@ -1610,6 +1626,25 @@ impl Solver {
                 }
             }
         }
+        // A pure enumeration sort: record its whole domain. Checked here
+        // rather than trusting `is_finite` alone — a parametric decl or one
+        // whose arities disagree with its constructor list is NOT treated as
+        // finite (that would make the quantifier loop claim a complete
+        // enumeration it did not do).
+        if decl.is_finite
+            && decl.params.is_empty()
+            && !decl.constructors.is_empty()
+            && decl.arities.len() == decl.constructors.len()
+            && decl.arities.iter().all(|&a| a == 0)
+        {
+            let ty = adsmt_core::Type::const_(&decl.sort_name, adsmt_core::Kind::Type);
+            let elems = decl
+                .constructors
+                .iter()
+                .map(|c| Term::const_(c, ty.clone()))
+                .collect();
+            self.finite_domains.insert(ty, elems);
+        }
         for t in self.theories.theories_mut() {
             if t.name() != "Datatypes" { continue; }
             if let Some(any) = t.as_any_mut()
@@ -2100,6 +2135,9 @@ impl Solver {
         // `combined` + the `instantiations.len()` fixpoint check
         // both stay deterministic).
         let mut instantiations: IndexSet<Term> = IndexSet::new();
+        // Set when a finite-sort quantifier could not be instantiated at some
+        // domain element; a later `sat` must then downgrade to `Unknown`.
+        let mut finite_enumeration_incomplete = false;
         for _round in 0..QUANTIFIER_ROUNDS {
             if expired(deadline) {
                 return SatResult::Unknown {
@@ -2124,18 +2162,61 @@ impl Solver {
                         crate::quant::HOIST_BUDGET,
                     );
                     let (quants, rest) = crate::quant::partition_quantifiers(&hoisted);
+                    let prev = instantiations.len();
+                    // Finite (enumeration) sorts: every ground term of such a
+                    // sort IS one of its constructors. The Datatypes theory
+                    // has no case split, so without this lemma a ground model
+                    // may put `c : D` outside `{A, B}` — and then a complete
+                    // enumeration of `∀x:D` over the constructors (below)
+                    // would still not be a model check. Valid in the theory
+                    // of the sort, so adding it can never fabricate `unsat`.
+                    if !self.finite_domains.is_empty() {
+                        let universe = crate::quant::collect_universe(&rest);
+                        for lemma in self.finite_exhaustiveness_lemmas(&universe) {
+                            instantiations.insert(lemma);
+                        }
+                    }
                     if quants.is_empty() {
-                        return SatResult::Sat {
-                            model: ground_model,
-                        };
+                        if instantiations.len() == prev {
+                            return SatResult::Sat {
+                                model: ground_model,
+                            };
+                        }
+                        continue;
                     }
                     let universe = crate::quant::collect_universe(&rest);
-                    let prev = instantiations.len();
                     for (var, body) in &quants {
                         if expired(deadline) {
                             return SatResult::Unknown {
                                 reason: "rlimit exceeded".to_string(),
                             };
+                        }
+                        // A quantifier over a finite (enumeration) sort is
+                        // instantiated over its WHOLE domain, every round —
+                        // no E-matching, no budget, no fresh-constant
+                        // fallback. Together with the exhaustiveness lemma
+                        // above this makes "no new instances" an actual model
+                        // check for the quantifier: the ground model fixes
+                        // every `D`-term to a constructor, and the body holds
+                        // at every constructor. (Before this the universe
+                        // held only ground SUBTERMS; with no `A`/`B` in the
+                        // input, tier 3 instantiated `∀x∀y. x = y` at one
+                        // fresh constant, the instance was trivially true,
+                        // and the loop answered `sat` to a valid goal's
+                        // negation.)
+                        if self.finite_domains.contains_key(&var.ty) {
+                            // An instance we could not build means the
+                            // enumeration is NOT complete; a `sat` from this
+                            // round would then be unjustified.
+                            match self.finite_instances(var, body) {
+                                Some(insts) => {
+                                    for inst in insts {
+                                        instantiations.insert(inst);
+                                    }
+                                }
+                                None => finite_enumeration_incomplete = true,
+                            }
+                            continue;
                         }
                         let before_tier1 = instantiations.len();
                         // Tier 1: Miller-pattern E-matching.
@@ -2169,6 +2250,11 @@ impl Solver {
                         }
                     }
                     if instantiations.len() == prev {
+                        if finite_enumeration_incomplete {
+                            return SatResult::Unknown {
+                                reason: "finite-sort quantifier not fully enumerated".to_string(),
+                            };
+                        }
                         return SatResult::Sat {
                             model: ground_model,
                         };
@@ -2221,6 +2307,98 @@ impl Solver {
     /// downstream tests and for future Tier-4 escalation paths
     /// that may want the unbounded shape; the dead-code lint is
     /// silenced accordingly.
+    /// Every instance of `∀var. body` over the finite domain of `var`'s sort.
+    ///
+    /// A directly nested prefix `∀y:D'. …` over further finite sorts is
+    /// expanded in the SAME call (the product of the domains, capped at
+    /// [`FINITE_PRODUCT_CAP`]), so `∃x∃y∃z:D. …` does not need one quantifier
+    /// round per binder — with `QUANTIFIER_ROUNDS = 3` a three-deep prefix
+    /// would otherwise exhaust the budget. Past the cap only the outer levels
+    /// that fit are expanded; the remaining inner quantifiers come back as
+    /// (positive, top-level) `∀` instances and are enumerated next round.
+    ///
+    /// `None` if some substitution failed — the enumeration is then not
+    /// complete and the caller must not conclude `sat`.
+    fn finite_instances(&self, var: &adsmt_core::Var, body: &Term) -> Option<Vec<Term>> {
+        // How many binders of the prefix fit under the cap. Types are not
+        // affected by shadowing, so peeling the un-instantiated body is exact.
+        let mut levels = 0usize;
+        let mut product = 1usize;
+        let (mut cur_ty, mut cur_body) = (var.ty.clone(), body.clone());
+        loop {
+            let Some(dom) = self.finite_domains.get(&cur_ty) else { break };
+            let next = product.saturating_mul(dom.len());
+            if levels > 0 && next > FINITE_PRODUCT_CAP {
+                break;
+            }
+            product = next;
+            levels += 1;
+            match cur_body.dest_forall() {
+                Some((v, b)) => {
+                    cur_ty = v.ty;
+                    cur_body = b;
+                }
+                None => break,
+            }
+        }
+        let mut out = Vec::new();
+        self.finite_expand(var, body, levels, &mut out)?;
+        Some(out)
+    }
+
+    fn finite_expand(
+        &self,
+        var: &adsmt_core::Var,
+        body: &Term,
+        levels: usize,
+        out: &mut Vec<Term>,
+    ) -> Option<()> {
+        let domain = self.finite_domains.get(&var.ty)?;
+        let v_arc = std::sync::Arc::new(var.clone());
+        for elem in domain {
+            let mut sigma = indexmap::IndexMap::new();
+            sigma.insert(v_arc.clone(), elem.clone());
+            let inst = body.subst(&sigma).ok()?;
+            if levels > 1
+                && let Some((v2, b2)) = inst.dest_forall()
+                && self.finite_domains.contains_key(&v2.ty)
+            {
+                self.finite_expand(&v2, &b2, levels - 1, out)?;
+            } else {
+                out.push(inst);
+            }
+        }
+        Some(())
+    }
+
+    /// The exhaustiveness lemma `t = C₁ ∨ … ∨ Cₙ` for every term `t` of
+    /// `universe` whose sort is a finite (enumeration) sort, except the
+    /// constructors themselves. In `universe` order, so deterministic.
+    fn finite_exhaustiveness_lemmas(&self, universe: &adsmt_quant::ematch::TermUniverse) -> Vec<Term> {
+        let mut out = Vec::new();
+        for t in universe.iter() {
+            let Some(domain) = self.finite_domains.get(&t.type_of()) else { continue };
+            if domain.contains(t) {
+                continue;
+            }
+            let mut disj: Option<Term> = None;
+            for c in domain {
+                let Ok(eq) = Term::mk_eq(t.clone(), c.clone()) else { continue };
+                disj = Some(match disj {
+                    None => eq,
+                    Some(acc) => match Term::mk_or(acc.clone(), eq) {
+                        Ok(o) => o,
+                        Err(_) => acc,
+                    },
+                });
+            }
+            if let Some(d) = disj {
+                out.push(d);
+            }
+        }
+        out
+    }
+
     #[allow(dead_code)]
     fn check_ground(&mut self, lits: &[(Term, bool)]) -> SatResult {
         self.check_ground_with_deadline(lits, None)
