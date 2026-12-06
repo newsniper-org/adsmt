@@ -266,7 +266,7 @@ fn literal(env: &mut Env, canonical: &str, sort: &str) -> Result<Term, TypeError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Ctx, Term, infer, is_def_eq, postulate};
+    use crate::{Ctx, Modality, Term, infer, is_def_eq, postulate};
 
     fn env_with_arith() -> Env {
         let mut env = Env::new();
