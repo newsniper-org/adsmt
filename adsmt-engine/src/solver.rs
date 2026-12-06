@@ -1788,6 +1788,15 @@ impl Solver {
         }
     }
 
+    /// The assert-path canonicalisation (selectors, then linear arithmetic),
+    /// applied to a quantifier instance before it joins the assertion set.
+    /// Substitution can rebuild exactly the shapes the assert path removed:
+    /// `∀x. P(x + 1)` at the universe term `n + -1` is `P((n + -1) + 1)`,
+    /// which UF would not equate with `P(n)`.
+    fn normalize_instance(&self, t: &Term) -> Term {
+        Self::normalize_arith(&self.normalize_selectors(t))
+    }
+
     /// Rewrite every linear-arithmetic sub-term to its canonical
     /// `Σ cᵢ·xᵢ + c` form.
     ///
@@ -1808,22 +1817,50 @@ impl Solver {
     /// Applied to every sub-term, so a canonical shape nested inside an
     /// uninterpreted application (`f (n + 0)`) is normalised too — that is
     /// what makes congruence see `f (n + 0)` and `f n` as one term.
+    ///
+    /// Integer sums are canonicalised with every non-arithmetic sub-term as an
+    /// opaque atom ([`adsmt_theory::arith::canonical_linear_int_atoms`]), so
+    /// `f(a) + 0`, `sk(y) + 0` and a quantifier instance `g(f(c) + 0)` collapse
+    /// too, not just sums of variables. The walk descends under binders: a
+    /// bound variable is just another atom, nothing moves across its binder,
+    /// and the rebuild is structural, so shadowing is preserved.
     fn normalize_arith(t: &Term) -> Term {
-        // Whole term first: if it linearises, that IS the answer and there is
-        // nothing below worth walking.
+        // Whole term first: if it linearises, that IS the answer — its atoms
+        // were normalised on the way in, and there is nothing else below.
+        if let Some(c) = adsmt_theory::arith::canonical_linear_int_atoms(
+            t,
+            &mut |a: &Term| Self::normalize_arith_children(a),
+        ) {
+            return c;
+        }
         if let Some(c) = adsmt_theory::arith::canonical_linear(t) {
             return c;
         }
+        Self::normalize_arith_children(t)
+    }
+
+    /// [`Self::normalize_arith`] applied to the immediate sub-terms of `t`.
+    fn normalize_arith_children(t: &Term) -> Term {
         match t.kind() {
             TermInner::App(f, x) => {
                 let nf = Self::normalize_arith(f);
                 let nx = Self::normalize_arith(x);
+                if nf == *f && nx == *x {
+                    return t.clone();
+                }
                 match Term::app(nf, nx) {
                     Ok(a) => a,
                     // Rebuilding cannot change typing, but never trade a
                     // well-formed term for a panic.
                     Err(_) => t.clone(),
                 }
+            }
+            TermInner::Lam(v, body) => {
+                let nb = Self::normalize_arith(body);
+                if nb == *body {
+                    return t.clone();
+                }
+                Term::lam((**v).clone(), nb)
             }
             _ => t.clone(),
         }
@@ -1844,7 +1881,13 @@ impl Solver {
                 } else {
                     Term::mk_not(t).expect("Bool")
                 };
-                (adsmt_quant::normalize_for_engine(&oriented), true)
+                // Again AFTER NNF + Skolemization: skolemizing `¬∀x. g(x+0) = g(x)`
+                // introduces `g(sk + 0) ≠ g(sk)`-shaped terms the first pass could
+                // not see (a Skolem function of outer binders is an atom).
+                (
+                    Self::normalize_arith(&adsmt_quant::normalize_for_engine(&oriented)),
+                    true,
+                )
             } else {
                 (t, polarity)
             };
@@ -2211,7 +2254,7 @@ impl Solver {
                             match self.finite_instances(var, body) {
                                 Some(insts) => {
                                     for inst in insts {
-                                        instantiations.insert(inst);
+                                        instantiations.insert(self.normalize_instance(&inst));
                                     }
                                 }
                                 None => finite_enumeration_incomplete = true,
@@ -2221,13 +2264,13 @@ impl Solver {
                         let before_tier1 = instantiations.len();
                         // Tier 1: Miller-pattern E-matching.
                         for inst in crate::quant::instantiate_one(var, body, &universe) {
-                            instantiations.insert(inst);
+                            instantiations.insert(self.normalize_instance(&inst));
                         }
                         // Tier 2: conflict-based — pick instantiations
                         // that directly contradict an existing negative
                         // ground assertion.
                         for inst in crate::quant_conflict::conflict_instantiate(var, body, &rest) {
-                            instantiations.insert(inst);
+                            instantiations.insert(self.normalize_instance(&inst));
                         }
                         // Tier 3: bounded enumeration. Fires only when
                         // Tier 1 and Tier 2 produced nothing new for
@@ -2245,7 +2288,7 @@ impl Solver {
                                         reason: "rlimit exceeded".to_string(),
                                     };
                                 }
-                                instantiations.insert(inst);
+                                instantiations.insert(self.normalize_instance(&inst));
                             }
                         }
                     }
