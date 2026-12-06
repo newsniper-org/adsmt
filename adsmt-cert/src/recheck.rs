@@ -594,10 +594,26 @@ fn check_witness(
             })
         }
         // Farkas: a nonnegative combination of the bounds must add up to
-        // an evidently false one.
+        // an evidently false one. That alone shows only that the BOUNDS are
+        // inconsistent — a witness could invent `x ≤ 0, x ≥ 1` and re-sum
+        // perfectly. A witness counts as verified only when its provenance
+        // also shows that every weighted bound follows from a literal the
+        // premises assert (see `check_linarith_provenance`); the conclusion
+        // must be `false`, the only thing a refutation of the premises
+        // derives.
         W::LinArith(w) => {
             check_farkas(id, w)?;
-            Ok(true)
+            if !is_false(&result.concl) {
+                return Err(RecheckError::WitnessRejected {
+                    step: id,
+                    kind: "Farkas",
+                    why: format!(
+                        "a Farkas refutation derives `false`, but the step claims `{}`",
+                        result.concl
+                    ),
+                });
+            }
+            check_linarith_provenance(id, w, premises)
         }
         // `Cas` IS re-checkable, but only by `adsmt-cas` (which owns the
         // exact-arithmetic `admit`); `adsmt-cert` stays dependency-light,
@@ -647,6 +663,484 @@ value was excluded from".into(),
             Ok(false)
         }
         W::Opaque { .. } | W::Arrays(_) | W::Polite(_) => Ok(false),
+    }
+}
+
+/// Does every bound of a Farkas witness follow from what the step assumes?
+///
+/// `Ok(true)` when every bound with a nonzero multiplier names a source
+/// literal, the premises assert that literal, and the bound follows from it
+/// by a checkable rule. `Ok(false)` when the witness carries no provenance,
+/// cites a source the premises do not assert, or uses a shape this checker
+/// cannot read: the step then counts as unverified, not as rejected. `Err`
+/// when provenance is present and WRONG: a bound that does not follow from
+/// its source, or a variable table that names one term twice or one name for
+/// two terms.
+///
+/// The rules a bound may follow by, with `C·x ⋈ k` the source and
+/// `A·x op r` the bound (both normalised to `≤`/`<`/`=`):
+///
+/// * scaling: `A = λ·C` for some `λ > 0` (any `λ ≠ 0` from an equality);
+/// * weakening: `λ·k ≤ r` (`<` where only the bound is strict);
+/// * integer rounding: when every variable of the source is `Int`-sorted
+///   (`A` is integral by construction), `A·x` is an integer, so `A·x ≤ v`
+///   gives `A·x ≤ ⌊v⌋` and `A·x < v` gives `A·x ≤ ⌈v⌉ − 1`. This is the
+///   rule behind an integer solver's tightened bounds: `x > 0` over `Int`
+///   is `x ≥ 1`, and `2x ≤ 3` is `x ≤ 1`. It was accepted implicitly
+///   before, since no bound was related to anything.
+fn check_linarith_provenance(
+    id: u32,
+    w: &crate::witness::LinArithWitness,
+    premises: &[&Term],
+) -> Result<bool, RecheckError> {
+    use crate::witness::BoundOp;
+    let bad = |why: String| RecheckError::WitnessRejected { step: id, kind: "Farkas", why };
+    if w.vars.is_empty() && w.sources.is_empty() {
+        // Even a witness over no variable at all needs a source: a ground
+        // bound like `0 ≤ -1` proves nothing about the hypotheses unless one
+        // of them says it.
+        return Ok(false);
+    }
+    if w.sources.len() != w.bounds.len() {
+        return Err(bad(format!("{} sources for {} bounds", w.sources.len(), w.bounds.len())));
+    }
+    // The variable table must be a bijection, and leave the `\0` name space
+    // to the source terms the table does not name (see `linear_term`).
+    if w.vars.iter().any(|(n, _)| n.starts_with('\0')) {
+        return Ok(false);
+    }
+    let mut by_name: HashMap<&str, &Term> = HashMap::new();
+    let mut by_term: Vec<(&Term, &str)> = Vec::new();
+    for (n, t) in &w.vars {
+        if by_name.insert(n.as_str(), t).is_some() {
+            return Err(bad(format!("variable `{n}` is named twice")));
+        }
+        if by_term.iter().any(|(u, _)| u.alpha_eq(t)) {
+            return Err(bad(format!("term `{t}` has two variable names")));
+        }
+        by_term.push((t, n.as_str()));
+    }
+    // What the premises assert, literal by literal.
+    let mut asserted: Vec<(Term, bool)> = Vec::new();
+    for p in premises {
+        forced_literals(p, true, &mut asserted);
+    }
+    for (i, (b, m)) in w.bounds.iter().zip(&w.farkas).enumerate() {
+        if *m == 0 {
+            continue;
+        }
+        let Some((atom, pol)) = &w.sources[i] else { return Ok(false) };
+        if !asserted.iter().any(|(a, p)| p == pol && a.alpha_eq(atom)) {
+            // Unverified, not rejected: the theory may legitimately reason
+            // from a literal the certificate does not record as a premise.
+            // Measured (seed-9 native differential, 356 unsat rows): three
+            // steps cite `-1 = -3`, `-2 = -3` and `dt_1 p = 3`, equalities
+            // datatype injectivity and selector reduction handed the
+            // arithmetic theory. The step is still sound, but this checker
+            // cannot see why, so it must not count it as verified (before
+            // provenance it did: the bound `0 = -2` re-sums on its own).
+            return Ok(false);
+        }
+        let Some(src) = linear_literal(atom, *pol, &by_term) else { return Ok(false) };
+        for n in b.coeffs.iter().map(|(n, _)| n) {
+            if !by_name.contains_key(n.as_str()) {
+                return Err(bad(format!("bound {i} names `{n}`, which the variable table does not")));
+            }
+        }
+        let mut a: Vec<(String, Q)> = Vec::new();
+        for (n, c) in &b.coeffs {
+            let Some(q) = Q::int(i128::from(*c)) else { return Ok(false) };
+            a.push((n.clone(), q));
+        }
+        let Some(r) = Q::int(i128::from(b.rhs)) else { return Ok(false) };
+        let bound = match b.op {
+            BoundOp::Le => Lin { coeffs: a, rel: Rel::Le, k: r },
+            BoundOp::Lt => Lin { coeffs: a, rel: Rel::Lt, k: r },
+            BoundOp::Eq => Lin { coeffs: a, rel: Rel::Eq, k: r },
+            BoundOp::Ge => match (Lin { coeffs: a, rel: Rel::Le, k: r }).negated() {
+                Some(l) => l,
+                None => return Ok(false),
+            },
+            BoundOp::Gt => match (Lin { coeffs: a, rel: Rel::Lt, k: r }).negated() {
+                Some(l) => l,
+                None => return Ok(false),
+            },
+            BoundOp::Ne => return Err(bad(format!("bound {i} is a disequality"))),
+        };
+        match implies(&src, &bound) {
+            Some(true) => {}
+            Some(false) => {
+                return Err(bad(format!(
+                    "bound {i} does not follow from its source `{}{atom}`",
+                    if *pol { "" } else { "¬" }
+                )));
+            }
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// The literals asserting `t` at `polarity` forces: through `not`, a true
+/// `and`, a false `or` and a false `=>`. A disjunction forces nothing.
+fn forced_literals(t: &Term, polarity: bool, out: &mut Vec<(Term, bool)>) {
+    use adsmt_core::TermInner;
+    if let Some(inner) = t.dest_not() {
+        forced_literals(&inner, !polarity, out);
+        return;
+    }
+    if let TermInner::App(f, b) = t.kind()
+        && let TermInner::App(g, a) = f.kind()
+        && let TermInner::Const(c) = g.kind()
+    {
+        let split = match (c.name.as_str(), polarity) {
+            ("and", true) => Some((true, true)),
+            ("or", false) => Some((false, false)),
+            ("=>", false) => Some((true, false)),
+            _ => None,
+        };
+        if let Some((pa, pb)) = split {
+            forced_literals(a, pa, out);
+            forced_literals(b, pb, out);
+            return;
+        }
+    }
+    out.push((t.clone(), polarity));
+}
+
+/// An exact rational over `i128`, CHECKED: an overflow is `None`, which makes
+/// the caller give up on verifying (never on accepting).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Q {
+    n: i128,
+    d: i128,
+}
+
+impl Q {
+    fn new(n: i128, d: i128) -> Option<Q> {
+        if d == 0 {
+            return None;
+        }
+        let g = gcd(n.checked_abs()?, d.checked_abs()?);
+        let g = if g == 0 { 1 } else { g };
+        let (mut n, mut d) = (n / g, d / g);
+        if d < 0 {
+            n = n.checked_neg()?;
+            d = d.checked_neg()?;
+        }
+        Some(Q { n, d })
+    }
+    fn int(n: i128) -> Option<Q> {
+        Q::new(n, 1)
+    }
+    fn zero() -> Q {
+        Q { n: 0, d: 1 }
+    }
+    fn add(self, o: Q) -> Option<Q> {
+        Q::new(self.n.checked_mul(o.d)?.checked_add(o.n.checked_mul(self.d)?)?, self.d.checked_mul(o.d)?)
+    }
+    fn neg(self) -> Option<Q> {
+        Some(Q { n: self.n.checked_neg()?, d: self.d })
+    }
+    fn mul(self, o: Q) -> Option<Q> {
+        Q::new(self.n.checked_mul(o.n)?, self.d.checked_mul(o.d)?)
+    }
+    fn div(self, o: Q) -> Option<Q> {
+        Q::new(self.n.checked_mul(o.d)?, self.d.checked_mul(o.n)?)
+    }
+    fn is_zero(self) -> bool {
+        self.n == 0
+    }
+    fn signum(self) -> i128 {
+        self.n.signum()
+    }
+    fn le(self, o: Q) -> Option<bool> {
+        Some(self.n.checked_mul(o.d)? <= o.n.checked_mul(self.d)?)
+    }
+    fn lt(self, o: Q) -> Option<bool> {
+        Some(self.n.checked_mul(o.d)? < o.n.checked_mul(self.d)?)
+    }
+    fn floor(self) -> Q {
+        Q { n: self.n.div_euclid(self.d), d: 1 }
+    }
+    fn ceil(self) -> Option<Q> {
+        if self.d == 1 { Some(self) } else { Q::int(self.n.div_euclid(self.d).checked_add(1)?) }
+    }
+    /// A numeral as the front ends spell one.
+    fn parse(s: &str) -> Option<Q> {
+        let s = s.strip_prefix("int:").or_else(|| s.strip_prefix("real:")).unwrap_or(s);
+        let (neg, body) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s),
+        };
+        if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
+        let q = match body.split_once('.') {
+            Some((ip, fp)) => {
+                let digits: i128 = format!("{ip}{fp}").parse().ok()?;
+                Q::new(digits, 10i128.checked_pow(u32::try_from(fp.len()).ok()?)?)?
+            }
+            None => Q::int(body.parse().ok()?)?,
+        };
+        if neg { q.neg() } else { Some(q) }
+    }
+}
+
+fn gcd(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rel {
+    Le,
+    Lt,
+    Eq,
+}
+
+/// `Σ coeffs ⋈ k` by variable name, plus whether every variable is `Int`.
+#[derive(Clone, Debug)]
+struct Lin {
+    coeffs: Vec<(String, Q)>,
+    rel: Rel,
+    k: Q,
+}
+
+impl Lin {
+    /// `C·x ≥ k` as `−C·x ≤ −k` (and `>` as `<`).
+    fn negated(self) -> Option<Lin> {
+        let mut coeffs = Vec::with_capacity(self.coeffs.len());
+        for (n, c) in self.coeffs {
+            coeffs.push((n, c.neg()?));
+        }
+        Some(Lin { coeffs, rel: self.rel, k: self.k.neg()? })
+    }
+    fn coeff(&self, n: &str) -> Q {
+        self.coeffs.iter().find(|(m, _)| m == n).map(|(_, c)| *c).unwrap_or(Q::zero())
+    }
+}
+
+/// A source literal as `Σ cᵢ·xᵢ ⋈ k` over the witness's variable names,
+/// plus whether every variable in it is an integer; `None` for a shape this
+/// checker does not read.
+struct Source {
+    lin: Lin,
+    integral: bool,
+}
+
+fn linear_literal(atom: &Term, polarity: bool, by_term: &[(&Term, &str)]) -> Option<Source> {
+    let mut extra: Vec<Term> = Vec::new();
+    use adsmt_core::TermInner;
+    let TermInner::App(f, rhs) = atom.kind() else { return None };
+    let TermInner::App(g, lhs) = f.kind() else { return None };
+    let TermInner::Const(c) = g.kind() else { return None };
+    // `lhs op rhs` as `lhs − rhs op 0`, `op` read at `polarity`.
+    let (rel, flip) = match (c.name.as_str(), polarity) {
+        ("<=", true) | (">", false) => (Rel::Le, false),
+        ("<", true) | (">=", false) => (Rel::Lt, false),
+        (">=", true) | ("<", false) => (Rel::Le, true),
+        (">", true) | ("<=", false) => (Rel::Lt, true),
+        ("=", true) => (Rel::Eq, false),
+        _ => return None,
+    };
+    // Only an arithmetic comparison is a linear constraint: `a = b` over an
+    // uninterpreted sort, or `p = q` over `Bool`, is not one, whatever names
+    // the witness's table gives its sides.
+    if !matches!(lhs.type_of().to_string().as_str(), "Int" | "Real") {
+        return None;
+    }
+    let mut terms: Vec<(String, Q)> = Vec::new();
+    let mut konst = Q::zero();
+    let mut integral = true;
+    let mut acc = Acc { terms: &mut terms, konst: &mut konst, integral: &mut integral, extra: &mut extra };
+    linear_term(lhs, Q::int(1)?, by_term, &mut acc)?;
+    linear_term(rhs, Q::int(-1)?, by_term, &mut acc)?;
+    terms.retain(|(_, c)| !c.is_zero());
+    let lin = Lin { coeffs: terms, rel, k: konst.neg()? };
+    let lin = if flip { lin.negated()? } else { lin };
+    Some(Source { lin, integral })
+}
+
+/// Where `linear_term` accumulates.
+struct Acc<'a> {
+    terms: &'a mut Vec<(String, Q)>,
+    konst: &'a mut Q,
+    integral: &'a mut bool,
+    /// Terms the witness's table does not name. They become variables of
+    /// their own, named `\0<index>` (a name space the table may not use), so
+    /// a source like `n + 1 > n` can cancel them. A bound may not mention
+    /// them, so a relation that needs one fails.
+    extra: &'a mut Vec<Term>,
+}
+
+/// Is `name` spelled as an arithmetic numeral (`int:12`, `real:1.5`, `12`,
+/// `-1.5`), whether or not [`Q::parse`] can hold its value?
+fn numeral_spelling(name: &str) -> bool {
+    let s = name.strip_prefix("int:").or_else(|| name.strip_prefix("real:")).unwrap_or(name);
+    let body = s.strip_prefix('-').unwrap_or(s);
+    !body.is_empty()
+        && body.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && body.bytes().filter(|b| *b == b'.').count() <= 1
+        && body.bytes().next().is_some_and(|b| b.is_ascii_digit())
+}
+
+/// Add `scale · t` to the accumulator.
+fn linear_term(t: &Term, scale: Q, by_term: &[(&Term, &str)], acc: &mut Acc<'_>) -> Option<()> {
+    use adsmt_core::TermInner;
+    let add_var = |acc: &mut Acc<'_>, n: String, ty_int: bool| -> Option<()> {
+        if !ty_int {
+            *acc.integral = false;
+        }
+        match acc.terms.iter_mut().find(|(m, _)| *m == n) {
+            Some((_, c)) => *c = c.add(scale)?,
+            None => acc.terms.push((n, scale)),
+        }
+        Some(())
+    };
+    if let Some((_, n)) = by_term.iter().find(|(u, _)| u.alpha_eq(t)) {
+        return add_var(acc, n.to_string(), t.type_of().to_string() == "Int");
+    }
+    match t.kind() {
+        TermInner::Const(c) => {
+            if let Some(q) = Q::parse(&c.name) {
+                *acc.konst = acc.konst.add(q.mul(scale)?)?;
+                return Some(());
+            }
+            // A numeral past this checker's i128 arithmetic is not read: the
+            // source stays unreplayed (faith), never an opaque variable — as
+            // a variable, a genuine certificate whose producer reduced the
+            // numeral exactly would be refused ("does not follow").
+            if numeral_spelling(&c.name) {
+                return None;
+            }
+        }
+        TermInner::App(f, x) => {
+            if let TermInner::Const(c) = f.kind() {
+                match c.name.as_str() {
+                    "-" => return linear_term(x, scale.neg()?, by_term, acc),
+                    // The `Int → Real` coercion is the identity on values; the
+                    // variable under it is still an integer.
+                    "to_real" | "int2real" => return linear_term(x, scale, by_term, acc),
+                    _ => {}
+                }
+            }
+            if let TermInner::App(g, a) = f.kind()
+                && let TermInner::Const(c) = g.kind()
+            {
+                match c.name.as_str() {
+                    "+" => {
+                        linear_term(a, scale, by_term, acc)?;
+                        return linear_term(x, scale, by_term, acc);
+                    }
+                    "-" => {
+                        linear_term(a, scale, by_term, acc)?;
+                        return linear_term(x, scale.neg()?, by_term, acc);
+                    }
+                    "*" => {
+                        return match (const_value(a), const_value(x)) {
+                            (Some(k), _) => linear_term(x, scale.mul(k)?, by_term, acc),
+                            (_, Some(k)) => linear_term(a, scale.mul(k)?, by_term, acc),
+                            _ => None,
+                        };
+                    }
+                    "/" => {
+                        let k = const_value(x)?;
+                        if k.is_zero() {
+                            return None;
+                        }
+                        return linear_term(a, scale.div(k)?, by_term, acc);
+                    }
+                    // Other interpreted operators have a meaning this reader
+                    // does not model; treating one as a variable could
+                    // relate a bound to it wrongly in neither direction, but
+                    // there is no need to: give up.
+                    "div" | "mod" | "abs" | "ite" | "select" | "store" => return None,
+                    _ => {}
+                }
+            }
+        }
+        TermInner::Var(_) => {}
+        TermInner::Lam(..) => return None,
+    }
+    // A variable or an uninterpreted application the table does not name.
+    let i = match acc.extra.iter().position(|u| u.alpha_eq(t)) {
+        Some(i) => i,
+        None => {
+            acc.extra.push(t.clone());
+            acc.extra.len() - 1
+        }
+    };
+    add_var(acc, format!("\0{i}"), t.type_of().to_string() == "Int")
+}
+
+/// The value of a ground arithmetic term, when it is one.
+fn const_value(t: &Term) -> Option<Q> {
+    let (mut terms, mut k, mut integral, mut extra) = (Vec::new(), Q::zero(), true, Vec::new());
+    let mut acc = Acc { terms: &mut terms, konst: &mut k, integral: &mut integral, extra: &mut extra };
+    linear_term(t, Q::int(1)?, &[], &mut acc)?;
+    terms.is_empty().then_some(k)
+}
+
+/// Does the source imply the bound? `None` when it cannot tell.
+fn implies(src: &Source, bound: &Lin) -> Option<bool> {
+    let s = &src.lin;
+    // A source with no variable is a closed question: false implies
+    // everything, true implies only bounds that are themselves true.
+    if s.coeffs.is_empty() {
+        let holds = match s.rel {
+            Rel::Le => Q::zero().le(s.k)?,
+            Rel::Lt => Q::zero().lt(s.k)?,
+            Rel::Eq => s.k.is_zero(),
+        };
+        if !holds {
+            return Some(true);
+        }
+        if !bound.coeffs.is_empty() {
+            return Some(false);
+        }
+        return Some(match bound.rel {
+            Rel::Le => Q::zero().le(bound.k)?,
+            Rel::Lt => Q::zero().lt(bound.k)?,
+            Rel::Eq => bound.k.is_zero(),
+        });
+    }
+    // λ from the first variable of the source; every coefficient must agree.
+    let (n0, c0) = &s.coeffs[0];
+    let lambda = bound.coeff(n0).div(*c0)?;
+    if lambda.is_zero() {
+        return Some(false);
+    }
+    let names: Vec<&String> =
+        s.coeffs.iter().map(|(n, _)| n).chain(bound.coeffs.iter().map(|(n, _)| n)).collect();
+    for n in names {
+        if s.coeff(n).mul(lambda)? != bound.coeff(n) {
+            return Some(false);
+        }
+    }
+    let v = s.k.mul(lambda)?;
+    match (s.rel, bound.rel) {
+        (Rel::Eq, Rel::Eq) => Some(v == bound.k),
+        (_, Rel::Eq) => Some(false),
+        (Rel::Le | Rel::Lt, _) if lambda.signum() < 0 => Some(false),
+        (srel, brel) => {
+            let strict_src = srel == Rel::Lt;
+            if src.integral {
+                // `A·x` is an integer: round the source's bound to one.
+                let t = if strict_src { v.ceil()?.add(Q::int(-1)?)? } else { v.floor() };
+                Some(if brel == Rel::Lt { t.lt(bound.k)? } else { t.le(bound.k)? })
+            } else {
+                Some(match brel {
+                    Rel::Le => v.le(bound.k)?,
+                    _ if strict_src => v.le(bound.k)?,
+                    _ => v.lt(bound.k)?,
+                })
+            }
+        }
     }
 }
 
@@ -775,10 +1269,17 @@ fn check_farkas(
         };
         let sign: i128 = if flip { -1 } else { 1 };
         strict |= is_strict;
+        // Each product of two i64s fits an i128, but a SUM of them need not:
+        // a wrapped sum can turn a satisfiable set of bounds into an
+        // "evidently false" one. Every operation is checked, and an overflow
+        // fails the witness.
+        let overflow = || bad("the combination overflows 128-bit arithmetic".into());
+        let term = |c: i64| sign.checked_mul(c as i128).and_then(|x| x.checked_mul(m as i128));
         for (v, c) in &b.coeffs {
-            *coeffs.entry(v.clone()).or_default() += sign * (*c as i128) * (m as i128);
+            let e = coeffs.entry(v.clone()).or_default();
+            *e = term(*c).and_then(|t| e.checked_add(t)).ok_or_else(overflow)?;
         }
-        rhs += sign * (b.rhs as i128) * (m as i128);
+        rhs = term(b.rhs).and_then(|t| rhs.checked_add(t)).ok_or_else(overflow)?;
     }
     if let Some((v, c)) = coeffs.iter().find(|(_, c)| **c != 0) {
         return Err(bad(format!(
@@ -1772,7 +2273,7 @@ mod tests {
         let id = r::theory(
             &mut b,
             "LIA",
-            TheoryWitness::LinArith(LinArithWitness { bounds, farkas }),
+            TheoryWitness::LinArith(LinArithWitness { bounds, farkas, ..Default::default() }),
             Vec::new(),
             Vec::new(),
             Term::const_("false", Type::bool_()),
@@ -1781,17 +2282,399 @@ mod tests {
     }
 
     #[test]
-    fn a_farkas_combination_is_re_summed() {
+    fn a_farkas_combination_without_provenance_is_summed_but_not_verified() {
         // `x ≤ 1` and `x ≥ 3` — i.e. `-x ≤ -3`. Adding them gives
-        // `0 ≤ -2`, false.
+        // `0 ≤ -2`, false. The sum is checked, but nothing says the step's
+        // hypotheses imply either bound, so the step stays a trusted
+        // `Theory` step rather than a `TheoryVerified` one. Before the
+        // provenance check this counted as verified (1), which certified the
+        // arithmetic of bounds no hypothesis was ever shown to imply.
         let bounds = vec![
             LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Le, rhs: 1 },
             LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Ge, rhs: 3 },
         ];
-        assert_eq!(
-            farkas_cert(bounds, vec![1, 1]).recheck().unwrap().verified_witnesses(),
-            1
+        let rep = farkas_cert(bounds, vec![1, 1]).recheck().unwrap();
+        assert_eq!(rep.verified_witnesses(), 0, "{rep:?}");
+        assert_eq!(rep.unverified_witnesses(), 1, "{rep:?}");
+    }
+
+    fn real_() -> Type {
+        Type::const_("Real", adsmt_core::Kind::Type)
+    }
+
+    fn cmp(op: &str, a: Term, b: Term) -> Term {
+        let ty = a.type_of();
+        let f = Term::const_(op, Type::fun(ty.clone(), Type::fun(ty, Type::bool_()).unwrap()).unwrap());
+        Term::app(Term::app(f, a).unwrap(), b).unwrap()
+    }
+
+    fn num(k: i64, ty: &Type) -> Term {
+        let pre = if ty.to_string() == "Int" { "int" } else { "real" };
+        Term::const_(&format!("{pre}:{k}"), ty.clone())
+    }
+
+    /// A LIA step with hypotheses `hyps`, the given bounds and multipliers,
+    /// and provenance: `vars` and one source per bound.
+    fn provenance_cert(
+        hyps: Vec<Term>,
+        bounds: Vec<LinearBound>,
+        farkas: Vec<i64>,
+        vars: Vec<(String, Term)>,
+        sources: Vec<Option<(Term, bool)>>,
+    ) -> Certificate {
+        let mut b = CertBuilder::default();
+        let id = r::theory(
+            &mut b,
+            "LIA",
+            TheoryWitness::LinArith(LinArithWitness { bounds, farkas, vars, sources }),
+            Vec::new(),
+            hyps,
+            Term::const_("false", Type::bool_()),
         );
+        b.snapshot(id)
+    }
+
+    /// `x > 0, x < 1` over `ty`, refuted by the tightened bounds `x ≥ 1`,
+    /// `x ≤ 0` that an integer solver works with.
+    fn tightened(ty: &Type, sources: Option<Vec<Option<(Term, bool)>>>) -> Certificate {
+        let x = Term::var("x", ty.clone());
+        let gt = cmp(">", x.clone(), num(0, ty));
+        let lt = cmp("<", x.clone(), num(1, ty));
+        let bounds = vec![
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Ge, rhs: 1 },
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Le, rhs: 0 },
+        ];
+        let sources = sources.unwrap_or_else(|| vec![Some((gt.clone(), true)), Some((lt.clone(), true))]);
+        provenance_cert(vec![gt, lt], bounds, vec![1, 1], vec![("x".into(), x)], sources)
+    }
+
+    #[test]
+    fn a_bound_tightened_over_int_is_checked_and_verified() {
+        // `x > 0` gives `x ≥ 1` only because `x` is an integer; the checker
+        // derives that by rounding, it does not take it on trust.
+        let rep = tightened(&int_(), None).recheck().unwrap();
+        assert_eq!(rep.verified_witnesses(), 1, "{rep:?}");
+    }
+
+    #[test]
+    fn the_same_tightening_over_real_is_rejected() {
+        // Over `Real`, `x > 0, x < 1` is satisfiable (x = 1/2): the bound
+        // `x ≥ 1` does not follow and the witness must be refused.
+        match tightened(&real_(), None).recheck() {
+            Err(RecheckError::WitnessRejected { kind: "Farkas", why, .. }) => {
+                assert!(why.contains("does not follow"), "{why}");
+            }
+            other => panic!("an unsound tightening must be caught, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bound_stronger_than_its_source_is_rejected() {
+        // `x > 0` claimed as the source of `x ≥ 2`: the Farkas sum of
+        // `x ≥ 2, x ≤ 1` cancels, but the first bound does not follow.
+        let x = Term::var("x", int_());
+        let gt = cmp(">", x.clone(), num(0, &int_()));
+        let le = cmp("<=", x.clone(), num(1, &int_()));
+        let bounds = vec![
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Ge, rhs: 2 },
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Le, rhs: 1 },
+        ];
+        let cert = provenance_cert(
+            vec![gt.clone(), le.clone()],
+            bounds,
+            vec![1, 1],
+            vec![("x".into(), x)],
+            vec![Some((gt, true)), Some((le, true))],
+        );
+        match cert.recheck() {
+            Err(RecheckError::WitnessRejected { kind: "Farkas", why, .. }) => {
+                assert!(why.contains("bound 0 does not follow"), "{why}");
+            }
+            other => panic!("must be caught, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_source_the_hypotheses_do_not_assert_is_not_verified() {
+        let x = Term::var("x", int_());
+        // The step assumes `x > 0` and `x < 1`, but the witness cites
+        // `x > 5`, which would justify `x ≥ 1` just as well.
+        let stray = cmp(">", x.clone(), num(5, &int_()));
+        let lt = cmp("<", x, num(1, &int_()));
+        let rep = tightened(&int_(), Some(vec![Some((stray, true)), Some((lt, true))])).recheck().unwrap();
+        assert_eq!(rep.verified_witnesses(), 0, "{rep:?}");
+    }
+
+    #[test]
+    fn a_source_at_the_wrong_polarity_is_not_verified() {
+        let x = Term::var("x", int_());
+        let gt = cmp(">", x.clone(), num(0, &int_()));
+        let lt = cmp("<", x, num(1, &int_()));
+        let rep = tightened(&int_(), Some(vec![Some((gt, false)), Some((lt, true))])).recheck().unwrap();
+        assert_eq!(rep.verified_witnesses(), 0, "{rep:?}");
+    }
+
+    #[test]
+    fn a_variable_table_that_is_not_a_bijection_is_rejected() {
+        // Two names for one term would let `x ≥ 1` and `y ≤ 0` refute
+        // nothing while their names keep the Farkas sum from cancelling; one
+        // name for two terms would let a bound about `y` borrow `x`'s source.
+        let x = Term::var("x", int_());
+        let y = Term::var("y", int_());
+        let gt = cmp(">", x.clone(), num(0, &int_()));
+        let lt = cmp("<", x.clone(), num(1, &int_()));
+        let bounds = || {
+            vec![
+                LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Ge, rhs: 1 },
+                LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Le, rhs: 0 },
+            ]
+        };
+        let srcs = || vec![Some((gt.clone(), true)), Some((lt.clone(), true))];
+        let hyps = || vec![gt.clone(), lt.clone()];
+        for vars in [
+            vec![("x".to_string(), x.clone()), ("x".to_string(), y.clone())],
+            vec![("x".to_string(), x.clone()), ("y".to_string(), x.clone())],
+        ] {
+            match provenance_cert(hyps(), bounds(), vec![1, 1], vars, srcs()).recheck() {
+                Err(RecheckError::WitnessRejected { kind: "Farkas", .. }) => {}
+                other => panic!("must be caught, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_equality_over_an_uninterpreted_sort_is_not_a_linear_source() {
+        // `a = b` over a sort `U` names no arithmetic fact, however the
+        // witness's table names `a` and `b`; an `Int` one does.
+        let u = Type::const_("U", adsmt_core::Kind::Type);
+        let (a, bb) = (Term::var("a", u.clone()), Term::var("b", u));
+        let table = [(&a, "a"), (&bb, "b")];
+        let eq = Term::mk_eq(a.clone(), bb.clone()).unwrap();
+        assert!(linear_literal(&eq, true, &table).is_none());
+        let (i, j) = (Term::var("i", int_()), Term::var("j", int_()));
+        let eq = Term::mk_eq(i.clone(), j.clone()).unwrap();
+        let src = linear_literal(&eq, true, &[(&i, "i"), (&j, "j")]).expect("an Int equality is linear");
+        assert_eq!(src.lin.rel, Rel::Eq);
+        assert!(src.integral);
+    }
+
+    #[test]
+    fn a_term_the_table_does_not_name_cancels_but_cannot_be_bounded() {
+        // `¬(n + 1 > n)` is `1 ≤ 0` whatever `n` is, so a ground bound
+        // `0 ≤ -1` follows; the table need not name `n`.
+        let n = Term::var("n", int_());
+        let plus = Term::const_("+", Type::fun(int_(), Type::fun(int_(), int_()).unwrap()).unwrap());
+        let n1 = Term::app(Term::app(plus, n.clone()).unwrap(), num(1, &int_())).unwrap();
+        let gt = cmp(">", n1, n.clone());
+        let ground = vec![LinearBound { coeffs: vec![], op: BoundOp::Le, rhs: -1 }];
+        let rep = provenance_cert(
+            vec![Term::mk_not(gt.clone()).unwrap()],
+            ground,
+            vec![1],
+            vec![],
+            vec![Some((gt.clone(), false))],
+        )
+        .recheck()
+        .unwrap();
+        assert_eq!(rep.verified_witnesses(), 1, "{rep:?}");
+        // `n > 0` cannot justify a bound on a name the table lacks.
+        let pos = cmp(">", n, num(0, &int_()));
+        let cert = provenance_cert(
+            vec![pos.clone()],
+            vec![LinearBound { coeffs: vec![("n".into(), 1)], op: BoundOp::Le, rhs: 0 }],
+            vec![1],
+            vec![],
+            vec![Some((pos, true))],
+        );
+        assert!(cert.recheck().is_err());
+    }
+
+
+    // ---- defect P4: invented bounds, forged provenance ----
+
+    /// The defect as reported: the step assumes only `x ≥ 0`, and the
+    /// witness invents `x ≤ 0, x ≥ 1`, which re-sum to `0 ≤ -1`. Without
+    /// provenance that was `TheoryVerified`. It must not be any more.
+    #[test]
+    fn invented_bounds_without_provenance_are_not_verified() {
+        let x = Term::var("x", int_());
+        let ge0 = cmp(">=", x.clone(), num(0, &int_()));
+        let bounds = vec![
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Le, rhs: 0 },
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Ge, rhs: 1 },
+        ];
+        let rep = provenance_cert(vec![ge0], bounds, vec![1, 1], Vec::new(), Vec::new())
+            .recheck()
+            .unwrap();
+        assert_eq!(rep.verified_witnesses(), 0, "{rep:?}");
+        assert_eq!(rep.unverified_witnesses(), 1, "{rep:?}");
+    }
+
+    /// The same invented bounds, now citing the one premise there is:
+    /// `x ≥ 0` gives neither `x ≤ 0` nor `x ≥ 1`, so the witness is refused.
+    #[test]
+    fn invented_bounds_citing_a_real_premise_are_rejected() {
+        let x = Term::var("x", int_());
+        let ge0 = cmp(">=", x.clone(), num(0, &int_()));
+        let bounds = vec![
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Le, rhs: 0 },
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Ge, rhs: 1 },
+        ];
+        let cert = provenance_cert(
+            vec![ge0.clone()],
+            bounds,
+            vec![1, 1],
+            vec![("x".into(), x)],
+            vec![Some((ge0.clone(), true)), Some((ge0, true))],
+        );
+        match cert.recheck() {
+            Err(RecheckError::WitnessRejected { kind: "Farkas", why, .. }) => {
+                assert!(why.contains("bound 0 does not follow"), "{why}");
+            }
+            other => panic!("an invented bound must be refused, got {other:?}"),
+        }
+    }
+
+    /// Strictness is part of what a bound says. Over `Real`, `x > 0, x ≤ 0`
+    /// is refuted only because `x > 0` is strict; a witness that moves the
+    /// strictness to the other bound (`x ≥ 0` from `x > 0` — a legal
+    /// weakening — with `x < 0` from `x ≤ 0` — not legal) still re-sums to
+    /// `0 < 0`, and must be refused. (Integer tightening, which turns a
+    /// strict bound into a non-strict one a unit away, is checked by
+    /// `a_bound_tightened_over_int_is_checked_and_verified` and refused over
+    /// `Real` by `the_same_tightening_over_real_is_rejected`.)
+    #[test]
+    fn a_bound_stricter_than_its_source_is_rejected() {
+        let x = Term::var("x", real_());
+        let gt = cmp(">", x.clone(), num(0, &real_()));
+        let le = cmp("<=", x.clone(), num(0, &real_()));
+        // Honest: `x > 0, x ≤ 0` refuted by `x > 0` (kept strict) and `x ≤ 0`.
+        let honest = vec![
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Gt, rhs: 0 },
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Le, rhs: 0 },
+        ];
+        let srcs = vec![Some((gt.clone(), true)), Some((le.clone(), true))];
+        let rep = provenance_cert(
+            vec![gt.clone(), le.clone()],
+            honest,
+            vec![1, 1],
+            vec![("x".into(), x.clone())],
+            srcs.clone(),
+        )
+        .recheck()
+        .unwrap();
+        assert_eq!(rep.verified_witnesses(), 1, "{rep:?}");
+        // Forged: `x ≥ 0` from `x > 0` is fine (weaker), but `x < 0` from
+        // `x ≤ 0` is STRONGER than its source — the strictness was added.
+        let forged = vec![
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Ge, rhs: 0 },
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Lt, rhs: 0 },
+        ];
+        match provenance_cert(vec![gt, le], forged, vec![1, 1], vec![("x".into(), x)], srcs)
+            .recheck()
+        {
+            Err(RecheckError::WitnessRejected { kind: "Farkas", why, .. }) => {
+                assert!(why.contains("bound 1 does not follow"), "{why}");
+            }
+            other => panic!("an added strictness must be refused, got {other:?}"),
+        }
+    }
+
+    /// A bound whose direction is flipped relative to its source: `x ≥ 3`
+    /// does not give `x ≤ 3`.
+    #[test]
+    fn a_bound_with_its_sources_sign_flipped_is_rejected() {
+        let x = Term::var("x", int_());
+        let ge3 = cmp(">=", x.clone(), num(3, &int_()));
+        let ge5 = cmp(">=", x.clone(), num(5, &int_()));
+        let bounds = vec![
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Le, rhs: 3 },
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Ge, rhs: 5 },
+        ];
+        let cert = provenance_cert(
+            vec![ge3.clone(), ge5.clone()],
+            bounds,
+            vec![1, 1],
+            vec![("x".into(), x)],
+            vec![Some((ge3, true)), Some((ge5, true))],
+        );
+        match cert.recheck() {
+            Err(RecheckError::WitnessRejected { kind: "Farkas", why, .. }) => {
+                assert!(why.contains("bound 0 does not follow"), "{why}");
+            }
+            other => panic!("a flipped bound must be refused, got {other:?}"),
+        }
+    }
+
+    /// A negated atom is a source at polarity `false`: `¬(x ≤ 2)` is
+    /// `x > 2`, which over `Int` is `x ≥ 3`.
+    #[test]
+    fn a_negated_atom_is_a_source_at_its_polarity() {
+        let x = Term::var("x", int_());
+        let le2 = cmp("<=", x.clone(), num(2, &int_()));
+        let le1 = cmp("<=", x.clone(), num(1, &int_()));
+        let bounds = vec![
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Ge, rhs: 3 },
+            LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Le, rhs: 1 },
+        ];
+        let rep = provenance_cert(
+            vec![Term::mk_not(le2.clone()).unwrap(), le1.clone()],
+            bounds,
+            vec![1, 1],
+            vec![("x".into(), x)],
+            vec![Some((le2, false)), Some((le1, true))],
+        )
+        .recheck()
+        .unwrap();
+        assert_eq!(rep.verified_witnesses(), 1, "{rep:?}");
+    }
+
+    /// A Farkas refutation derives `false`; a step that claims anything
+    /// else from it is refused, as an EUF chain that proves something other
+    /// than its step's claim is.
+    #[test]
+    fn a_farkas_step_that_claims_something_other_than_false_is_rejected() {
+        let x = Term::var("x", int_());
+        let le1 = cmp("<=", x.clone(), num(1, &int_()));
+        let ge3 = cmp(">=", x.clone(), num(3, &int_()));
+        let mut b = CertBuilder::default();
+        let id = r::theory(
+            &mut b,
+            "LIA",
+            TheoryWitness::LinArith(LinArithWitness {
+                bounds: vec![
+                    LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Le, rhs: 1 },
+                    LinearBound { coeffs: vec![("x".into(), 1)], op: BoundOp::Ge, rhs: 3 },
+                ],
+                farkas: vec![1, 1],
+                vars: vec![("x".into(), x.clone())],
+                sources: vec![Some((le1.clone(), true)), Some((ge3.clone(), true))],
+            }),
+            Vec::new(),
+            vec![le1, ge3],
+            // claims `x = x`, not `false`
+            Term::mk_eq(x.clone(), x).unwrap(),
+        );
+        match b.snapshot(id).recheck() {
+            Err(RecheckError::WitnessRejected { kind: "Farkas", why, .. }) => {
+                assert!(why.contains("derives `false`"), "{why}");
+            }
+            other => panic!("must be caught, got {other:?}"),
+        }
+    }
+
+    /// Sixteen copies of `-2^62·x ≤ 2^61` with multipliers 2^62 sum to
+    /// `-2^128·x ≤ 2^127`: `x` does not cancel and the bound is not false.
+    /// In 128-bit wrapping arithmetic both sums wrapped (`0 ≤ -2^127`). It
+    /// must be rejected, not accepted and not a panic.
+    #[test]
+    fn a_farkas_sum_that_overflows_is_rejected() {
+        let b = LinearBound { coeffs: vec![("x".into(), -(1i64 << 62))], op: BoundOp::Le, rhs: 1i64 << 61 };
+        let cert = farkas_cert(vec![b; 16], vec![1i64 << 62; 16]);
+        match cert.recheck() {
+            Err(RecheckError::WitnessRejected { kind: "Farkas", .. }) => {}
+            other => panic!("an overflowing combination must be refused, got {other:?}"),
+        }
     }
 
     #[test]
