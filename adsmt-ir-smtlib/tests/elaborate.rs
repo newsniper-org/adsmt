@@ -182,18 +182,18 @@ fn slice3a_nested_datatypes_monomorphize() {
     let r = elaborate(src).expect("nested datatype admits");
     // both the output datatype and its specialized container are in the env.
     assert!(r.env.lookup("Tree").is_some(), "Tree admitted");
-    assert!(r.env.lookup("List#Tree").is_some(), "List#Tree (the specialization) admitted");
+    assert!(r.env.lookup("!dt.List#Tree").is_some(), "List#Tree (the specialization) admitted");
     // the parametric `List` itself is NOT admitted (it is a template).
     assert!(r.env.lookup("List").is_none(), "the parametric List is not a kernel type");
     // the output constructor `node` and the mangled container ctors exist.
     assert!(r.env.ctor_of("node").is_some(), "node is a constructor");
-    assert!(r.env.ctor_of("nil#List#Tree").is_some(), "nil#List#Tree is a constructor");
-    assert!(r.env.ctor_of("cons#List#Tree").is_some(), "cons#List#Tree is a constructor");
+    assert!(r.env.ctor_of("!ctor.nil#List#Tree").is_some(), "nil#List#Tree is a constructor");
+    assert!(r.env.ctor_of("!ctor.cons#List#Tree").is_some(), "cons#List#Tree is a constructor");
     // a value over the group type-checks: `node` applied to a `List#Tree` value
     // (`nil#List#Tree`) is a `Tree` (the Tree ⇄ List#Tree cross-reference).
-    let lnil = Term::cnst("nil#List#Tree");
+    let lnil = Term::cnst("!ctor.nil#List#Tree");
     assert!(
-        is_def_eq(&r.env, &type_of(&r.env, &lnil).unwrap(), &Term::cnst("List#Tree")),
+        is_def_eq(&r.env, &type_of(&r.env, &lnil).unwrap(), &Term::cnst("!dt.List#Tree")),
         "nil#List#Tree : List#Tree"
     );
     let node_app = Term::app(Term::cnst("node"), lnil);
@@ -204,11 +204,11 @@ fn slice3a_nested_datatypes_monomorphize() {
     // a non-trivial container value: `(cons#List#Tree (node nil#List#Tree)
     // nil#List#Tree)` is a `List#Tree` (cons : Tree → List#Tree → List#Tree).
     let one = Term::apps(
-        Term::cnst("cons#List#Tree"),
-        [Term::app(Term::cnst("node"), Term::cnst("nil#List#Tree")), Term::cnst("nil#List#Tree")],
+        Term::cnst("!ctor.cons#List#Tree"),
+        [Term::app(Term::cnst("node"), Term::cnst("!ctor.nil#List#Tree")), Term::cnst("!ctor.nil#List#Tree")],
     );
     assert!(
-        is_def_eq(&r.env, &type_of(&r.env, &one).unwrap(), &Term::cnst("List#Tree")),
+        is_def_eq(&r.env, &type_of(&r.env, &one).unwrap(), &Term::cnst("!dt.List#Tree")),
         "cons-built List#Tree value type-checks"
     );
 }
@@ -224,10 +224,10 @@ fn slice3a_nested_rose_tree() {
     "#;
     let r = elaborate(src).expect("Rose admits");
     assert!(r.env.lookup("Rose").is_some());
-    assert!(r.env.lookup("List#Rose").is_some());
+    assert!(r.env.lookup("!dt.List#Rose").is_some());
     assert!(r.env.ctor_of("rose").is_some());
     // a leaf rose: `(rose lnil#List#Rose) : Rose`.
-    let leaf = Term::app(Term::cnst("rose"), Term::cnst("lnil#List#Rose"));
+    let leaf = Term::app(Term::cnst("rose"), Term::cnst("!ctor.lnil#List#Rose"));
     assert!(is_def_eq(&r.env, &type_of(&r.env, &leaf).unwrap(), &Term::cnst("Rose")));
 }
 
@@ -243,8 +243,8 @@ fn slice3a_double_nesting_terminates() {
     "#;
     let r = elaborate(src).expect("double nesting saturates");
     assert!(r.env.lookup("Tree").is_some());
-    assert!(r.env.lookup("List#Tree").is_some(), "inner List#Tree reached");
-    assert!(r.env.lookup("List#List#Tree").is_some(), "outer List#List#Tree reached");
+    assert!(r.env.lookup("!dt.List#Tree").is_some(), "inner List#Tree reached");
+    assert!(r.env.lookup("!dt.List#List#Tree").is_some(), "outer List#List#Tree reached");
     assert!(r.env.ctor_of("branch").is_some());
 }
 
@@ -269,30 +269,24 @@ fn slice3a_non_regular_nesting_rejected() {
     }
 }
 
-/// **Soundness backstop (mangle collision)**: the monomorphizer mints member
-/// names with a `#` sigil (`List#Tree`). The lexer admits `#` in a `|quoted|`
-/// symbol, so a user *can* introduce a colliding name — but every member is
-/// emitted through the kernel's checked `declare_mutual`, whose `DuplicateConst`
-/// gate then refuses the collision. Confirm it is a *clean* `FaceError::Kernel`
-/// (no panic, no silent acceptance, never a trusted ill-typed term) — i.e. the
-/// "everything routes through the kernel admitter" invariant actually holds.
+/// **No mangle collision**: the monomorphizer mints GENERATED member names
+/// (`!dt.List#Tree`, `adsmt_names`), so a user sort literally named
+/// `|List#Tree|` is just the user's sort — before the reserved namespace it
+/// was the same name and the kernel's `DuplicateConst` gate had to refuse the
+/// whole script. A user `|!dt.List#Tree|` is escaped (`!!!dt.List#Tree`).
 #[test]
-fn slice3a_mangle_collision_is_clean_kernel_rejection() {
-    // a user pre-declares a sort literally named `List#Tree` (via the |quoted|
-    // form, since `#` is not a standard simple-symbol char); the nested
-    // datatype below would monomorphize `(List Tree)` to that same name.
+fn slice3a_mangle_names_cannot_collide_with_user_symbols() {
     let src = r#"
         (declare-sort |List#Tree| 0)
+        (declare-sort |!dt.List#Tree| 0)
         (declare-datatypes ((List 1) (Tree 0))
           ((par (T) ((nil) (cons (head T) (tail (List T)))))
            ((node (kids (List Tree))))))
     "#;
-    match elaborate(src) {
-        // the kernel's DuplicateConst gate refuses the collision (surfaced as a
-        // Kernel rejection — NOT an Unsupported guess, NOT a panic, NOT a sat).
-        Err(FaceError::Kernel(_)) => {}
-        other => panic!("expected a clean kernel DuplicateConst rejection, got {other:?}"),
-    }
+    let r = elaborate(src).expect("no collision");
+    assert!(r.env.lookup("List#Tree").is_some());
+    assert!(r.env.lookup("!!!dt.List#Tree").is_some());
+    assert!(r.env.ctor_of("!ctor.cons#List#Tree").is_some());
 }
 
 /// **Round-trip through the REAL producer**: a monomorphized group records into
@@ -315,16 +309,16 @@ fn slice3a_monomorphized_group_survives_bank_roundtrip() {
     let bytes = bank_encode(&r.env).expect("bank-encode the monomorphized group");
     let env2 = bank_decode(&bytes).expect("bank-decode replays through checked admitters");
     // the specialized member + its mangled constructors are present after replay.
-    assert!(env2.lookup("List#Tree").is_some(), "List#Tree survives replay");
-    assert!(env2.ctor_of("cons#List#Tree").is_some(), "cons#List#Tree survives replay");
+    assert!(env2.lookup("!dt.List#Tree").is_some(), "List#Tree survives replay");
+    assert!(env2.ctor_of("!ctor.cons#List#Tree").is_some(), "cons#List#Tree survives replay");
     // a non-trivial value over the specialized type type-checks in the REPLAYED
     // env: (cons#List#Tree (node nil#List#Tree) nil#List#Tree) : List#Tree.
     let v = Term::apps(
-        Term::cnst("cons#List#Tree"),
-        [Term::app(Term::cnst("node"), Term::cnst("nil#List#Tree")), Term::cnst("nil#List#Tree")],
+        Term::cnst("!ctor.cons#List#Tree"),
+        [Term::app(Term::cnst("node"), Term::cnst("!ctor.nil#List#Tree")), Term::cnst("!ctor.nil#List#Tree")],
     );
     assert!(
-        is_def_eq(&env2, &type_of(&env2, &v).unwrap(), &Term::cnst("List#Tree")),
+        is_def_eq(&env2, &type_of(&env2, &v).unwrap(), &Term::cnst("!dt.List#Tree")),
         "the replayed specialization still type-checks a value"
     );
 }

@@ -8,6 +8,7 @@ description = "The lu-kb-successor unified solve orchestration: elaborate → lo
 # DatatypeDecl for the delegation renderer's `(declare-datatypes …)` emission.
 adsmt-theory = { version = "=1.0.0-rc.42.1", path = "../adsmt-theory" }
 adsmt-ir-lukb = { path = "../adsmt-ir-lukb" }
+adsmt-names = { path = "../adsmt-names" }
 adsmt-ir-lower = { path = "../adsmt-ir-lower" }
 adsmt-engine = { path = "../adsmt-engine" }
 adsmt-core = { path = "../adsmt-core" }

@@ -69,6 +69,6 @@ pub mod elab;
 pub mod error;
 pub mod sexpr;
 
-pub use elab::{Elaborated, elaborate};
+pub use elab::{CheckSat, Elaborated, elaborate};
 pub use error::FaceError;
 pub use sexpr::{ParseError, Sexpr, parse_all};

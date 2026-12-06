@@ -23,7 +23,7 @@
 use adsmt_core::Term;
 use adsmt_engine::{EngineLawProver, SatResult, Solver};
 use adsmt_ir_lukb::{Confidence, LuKbOutputMode, UnifiedVerdict, elaborate_with_prover};
-use adsmt_ir_lower::lower_with_triggers;
+use adsmt_ir_lower::{lower_with_triggers, lower_with_triggers_from};
 
 
 /// One goal obligation's proof certificate.
@@ -108,9 +108,13 @@ fn solve_collecting(
     // Lower hypotheses + goals to engine HOL (#325). All-or-nothing: an
     // unlowerable construct ⇒ sound `Unknown`. The face's out-of-band trigger
     // map rides along (one kernel-term-keyed map covers both calls).
+    // The goal-side call continues the hypothesis side's fresh-name counter, so
+    // the generated binder names (`!x.N`) are distinct across the whole query.
+    let hyps_lowered = lower_with_triggers(&elab.env, &elab.hypotheses, &elab.triggers);
+    let first_fresh = hyps_lowered.as_ref().map_or(0, |h| h.next_fresh);
     let (hyps, goals) = match (
-        lower_with_triggers(&elab.env, &elab.hypotheses, &elab.triggers),
-        lower_with_triggers(&elab.env, &elab.goals, &elab.triggers),
+        hyps_lowered,
+        lower_with_triggers_from(&elab.env, &elab.goals, &elab.triggers, first_fresh),
     ) {
         (Ok(h), Ok(g)) => (h, g),
         // Unconditional for the same reason as the elaborate failure above,
@@ -118,7 +122,7 @@ fn solve_collecting(
         (a, b) => {
             let (a, b) = (a.err().map(|e| e.to_string()), b.err().map(|e| e.to_string()));
             for e in a.iter().chain(b.iter()) {
-                eprintln!("lu-kb: cannot lower to the solver: {e}");
+                eprintln!("lu-kb: cannot lower to the solver: {}", adsmt_names::unescape_in_text(e));
             }
             if std::env::var_os("ADSMT_LUKB_DEBUG").is_some() {
                 eprintln!("[lukb-dbg] lower failed: hyps={a:?} goals={b:?}");
@@ -164,7 +168,7 @@ fn solve_collecting(
         // the PROGRAM, not a limit of the engine, and a bare `unknown` would
         // read as "could not decide" when the answer is "this module says
         // something false".
-        eprintln!("lu-kb: {bad}");
+        eprintln!("lu-kb: {}", adsmt_names::unescape_in_text(&bad));
         return SolveOutcome {
             verdict: UnifiedVerdict::smt(Confidence::Unknown),
             certificates: Vec::new(),

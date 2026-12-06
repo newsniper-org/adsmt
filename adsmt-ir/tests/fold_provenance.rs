@@ -74,7 +74,7 @@ fn the_theory_operators_still_fold() {
     theory::install_int_real(&mut env).unwrap();
     let int = Term::cnst(theory::INT);
     for k in ["1", "2", "3"] {
-        postulate(&mut env, k, int.clone()).unwrap();
+        theory::int_literal(&mut env, k).unwrap();
     }
     let prop = Term::prop();
     postulate(&mut env, "true", prop.clone()).unwrap();
@@ -88,4 +88,33 @@ fn the_theory_operators_still_fold() {
     assert_eq!(whnf(&env, &bin(theory::INT_LT, "2", "1")), Term::cnst("false"));
     let eq = Term::apps(Term::cnst("="), [int, Term::cnst("1"), Term::cnst("2")]);
     assert_eq!(whnf(&env, &eq), Term::cnst("false"));
+}
+
+/// A numeral is a number by PROVENANCE: constants spelled `1`/`2` that were
+/// plainly postulated (not minted by `theory::int_literal`) are opaque, even
+/// under the real theory operators.
+#[test]
+fn a_look_alike_numeral_is_not_folded() {
+    let mut env = Env::new();
+    theory::install_int_real(&mut env).unwrap();
+    let int = Term::cnst(theory::INT);
+    for k in ["1", "2"] {
+        postulate(&mut env, k, int.clone()).unwrap();
+    }
+    assert!(!env.is_literal("1"));
+    let t = bin(theory::INT_LT, "2", "1");
+    assert_eq!(whnf(&env, &t), t);
+    // and minting the literal over a look-alike is refused, never reused.
+    assert!(theory::int_literal(&mut env, "1").is_err());
+}
+
+#[test]
+fn literals_carry_their_mark_through_the_bank() {
+    let mut env = Env::new();
+    theory::install_int_real(&mut env).unwrap();
+    theory::int_literal(&mut env, "7").unwrap();
+    theory::real_literal(&mut env, "2.5").unwrap();
+    let bytes = adsmt_ir::bank::bank_encode(&env).unwrap();
+    let back = adsmt_ir::bank::bank_decode(&bytes).unwrap();
+    assert!(back.is_literal("7") && back.is_literal("2.5"));
 }

@@ -697,7 +697,7 @@ mod tests {
             constructors: vec!["zero".into(), "succ".into()],
             is_finite: false,
             arities: vec![0, 1],
-            selectors: vec![vec![], vec!["succ!sel0".into()]],
+            selectors: vec![vec![], vec!["!sel0.succ".into()]],
             params: vec![],
             field_sorts: vec![vec![], vec!["N".into()]],
         };
@@ -711,7 +711,7 @@ mod tests {
             Term::app(Term::app(Term::const_("=", eq_ty), x.clone()).unwrap(), x).unwrap();
         let s = render_smtlib(&[], &goal, std::slice::from_ref(&n), &PatternMap::new()).expect("renders");
         assert!(
-            s.contains("(declare-datatypes ((N 0) ) (((zero) (succ (succ!sel0 N)) ) ))"),
+            s.contains("(declare-datatypes ((N 0) ) (((zero) (succ (!sel0.succ N)) ) ))"),
             "got:\n{s}"
         );
         assert!(!s.contains("(declare-sort N"), "datatype sort must not be re-declared:\n{s}");

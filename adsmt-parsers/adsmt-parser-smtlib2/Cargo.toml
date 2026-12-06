@@ -6,6 +6,7 @@ license.workspace = true
 description = "SMT-LIB v2 parser/emitter (S-expression layer, command grammar, term conversion)"
 
 [dependencies]
+adsmt-names.workspace = true
 adsmt-core.workspace = true
 thiserror.workspace = true
 indexmap.workspace = true

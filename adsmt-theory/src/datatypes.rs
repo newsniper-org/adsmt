@@ -837,7 +837,7 @@ impl Datatypes {
         }
         let peano_of = |sort: &str| peanos.iter().find(|(s, _)| s == sort).map(|(_, p)| p.clone());
         let int_ty = Type::const_("Int", adsmt_core::Kind::Type);
-        let img = |t: &Term| Term::var(&format!("!peano_img!{t}"), int_ty.clone());
+        let img = |t: &Term| Term::var(&adsmt_names::generated(&format!("peano_img!{t}")), int_ty.clone());
         let lit = |k: i128| Term::const_(&format!("int:{k}"), int_ty.clone());
         let int_bin = |op: &str, a: Term, b: Term| -> Option<Term> {
             let ty = Type::fun(int_ty.clone(), Type::fun(int_ty.clone(), int_ty.clone()).ok()?).ok()?;
@@ -1377,7 +1377,7 @@ mod tests {
                 sort_name: sort.to_string(),
                 constructors: ctors.iter().map(|s| s.to_string()).collect(),
                 arities: vec![0, 1],
-                selectors: vec![vec![], vec![format!("{sort}!sel0")]],
+                selectors: vec![vec![], vec![adsmt_names::selector(&sort, 0)]],
                 field_sorts: vec![vec![], vec!["Int".to_string()]],
                 params: Vec::new(),
                 is_finite: false,
@@ -1877,7 +1877,7 @@ mod tests {
         dt
     }
     fn img_of(t: &Term) -> Term {
-        Term::var(&format!("!peano_img!{t}"), Type::const_("Int", Kind::Type))
+        Term::var(&adsmt_names::generated(&format!("peano_img!{t}")), Type::const_("Int", Kind::Type))
     }
 
     #[test]

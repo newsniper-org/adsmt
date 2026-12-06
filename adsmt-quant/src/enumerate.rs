@@ -101,7 +101,7 @@ pub fn enumerate(
     // fires when the sort is otherwise un-witnessed; a sort with ground terms
     // enumerates over those as before.
     if !matched_sort {
-        let fresh = Term::const_(&format!("!mbqi-fresh!{}", var.ty), var.ty.clone());
+        let fresh = Term::const_(&adsmt_names::generated(&format!("mbqi-fresh!{}", var.ty)), var.ty.clone());
         let mut sigma: IndexMap<Arc<Var>, Term> = IndexMap::new();
         sigma.insert(v_arc.clone(), fresh);
         if let Ok(instantiated) = body.subst(&sigma) {

@@ -1869,17 +1869,31 @@ fn abductive_candidates_json(
     serde_json::json!({ "abductive_candidates": items }).to_string()
 }
 
+/// An escaped user name (`!!…`) in the user's spelling; every other name —
+/// numerals, operators, plain symbols — verbatim.
+fn user_symbol(name: &str) -> String {
+    if adsmt_names::is_escaped(name) {
+        adsmt_names::smtlib_user_symbol(name)
+    } else {
+        name.to_string()
+    }
+}
+
 /// rc.35 — render a `Term` as a re-parseable SMT-LIB expression by
 /// flattening the curried HOL application spine `((f a) b) → (f a b)`
 /// (the engine's `Term` Display prints `f a b` *without* the outer
 /// parens, which cvc5 / Verus can't re-read). Covers the
 /// first-order fragment abducts live in; a `Lam` (rare in an abduct)
 /// falls back to a `(lambda ((v T)) body)` form.
+///
+/// Names print in the USER's spelling (`adsmt_names::smtlib_user_symbol`):
+/// the lexer escaped them, and this text is read by the user and spliced next
+/// to the user's own source text (the delegated abduce query).
 fn term_to_smtlib(t: &Term) -> String {
     use adsmt_core::TermInner;
     match t.kind() {
-        TermInner::Var(v) => v.name.clone(),
-        TermInner::Const(c) => c.name.clone(),
+        TermInner::Var(v) => user_symbol(&v.name),
+        TermInner::Const(c) => user_symbol(&c.name),
         TermInner::App(_, _) => {
             // Collect the spine: walk left through `App` heads,
             // accumulating args, until a non-App head remains.
@@ -1894,7 +1908,12 @@ fn term_to_smtlib(t: &Term) -> String {
             format!("({} {})", term_to_smtlib(head), rendered.join(" "))
         }
         TermInner::Lam(v, body) => {
-            format!("(lambda (({} {})) {})", v.name, v.ty, term_to_smtlib(body))
+            format!(
+                "(lambda (({} {})) {})",
+                user_symbol(&v.name),
+                v.ty,
+                term_to_smtlib(body)
+            )
         }
     }
 }
@@ -2361,7 +2380,8 @@ fn emit_abduct_define_fun(name: &str, candidate: Option<&RankedCandidate>) {
     match candidate {
         Some(rc) => {
             println!(
-                "(define-fun {name} () Bool {})",
+                "(define-fun {} () Bool {})",
+                adsmt_names::smtlib_user_symbol(name),
                 render_abduct_body(&rc.candidate.hypotheses)
             );
         }
@@ -4083,12 +4103,15 @@ impl Driver {
                 for (name, sig) in &self.registry.funs {
                     if let Some(body) = &sig.body {
                         if sig.params.is_empty() {
+                            let name = adsmt_names::smtlib_user_symbol(name);
                             println!("  (define-fun {name} () {} {})", sig.result, body);
                         }
                     }
                 }
                 // Engine-witnessed atom assignments.
                 for (name, polarity) in &model.bool_assignments {
+                    // the user's spelling (`|5|`, `!x`), not the escaped name
+                    let name = adsmt_names::smtlib_user_symbol(name);
                     println!(
                         "  (define-fun {name} () Bool {})",
                         if *polarity { "true" } else { "false" }

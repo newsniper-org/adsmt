@@ -174,7 +174,8 @@ injection, which sort), not just a typecheck-time annotation — the same lever
      name applied as a function (`field(x)` — verus emits AIR selector
      applies `` `<Ind>./<Ctor>/?N`(x) `` verbatim) rewrites in the same
      unknown-symbol arm onto the CANONICAL positional selector
-     `{ctor}!sel{i}`, postulated `D → fieldTy` at the `data` site (an opaque
+     `!sel{i}.{ctor}` (a generated name, `adsmt_names::selector`; it was
+     `{ctor}!sel{i}` until 2026-12-06), postulated `D → fieldTy` at the `data` site (an opaque
      `Open` constant — still no kernel selector primitive; `infer` just
      types it). The #325 lowering recognizes the canonical spelling
      (`try_selector`) and emits the `Const`-leaf application the engine's

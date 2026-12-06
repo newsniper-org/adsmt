@@ -1,7 +1,7 @@
 //! v0.19 C.1 — bit-blasting BV expressions to SAT clauses.
 //!
 //! Lowers a BV equality `(= lhs rhs)` (width `w`) into a CNF set
-//! over fresh boolean atoms `__bvb_<var>_<idx>` (one per bit per
+//! over fresh boolean atoms `!bvb.<var>.<idx>` (one per bit per
 //! BV variable). The resulting clauses can be solved directly by
 //! [`crate::oxiz_backend::solve`] under the `oxiz` feature, or by
 //! the built-in DPLL fallback.
@@ -65,7 +65,7 @@ impl Bit {
 }
 
 /// Allocator for fresh Tseitin auxiliaries. The counter feeds a
-/// deterministic atom name `__bva_<n>` so identical inputs
+/// deterministic atom name `!bva.<n>` so identical inputs
 /// produce identical clause sets across runs.
 #[derive(Default, Debug)]
 pub struct BlastEnv {
@@ -79,7 +79,7 @@ impl BlastEnv {
     fn fresh_aux(&mut self) -> Term {
         let n = self.aux_counter;
         self.aux_counter += 1;
-        let name = format!("__bva_{n}");
+        let name = adsmt_names::fresh("bva", n);
         Term::var(name.as_str(), Type::bool_())
     }
 
@@ -175,7 +175,7 @@ impl BlastEnv {
 /// Bit name for the `idx`th bit of BV variable `var_name`.
 /// Bit 0 is the LSB.
 fn bit_var(var_name: &str, idx: u32) -> Term {
-    let name = format!("__bvb_{var_name}_{idx}");
+    let name = adsmt_names::generated(&format!("bvb.{var_name}.{idx}"));
     Term::var(name.as_str(), Type::bool_())
 }
 

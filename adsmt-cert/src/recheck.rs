@@ -236,7 +236,7 @@ impl Certificate {
 
 
 /// Reserved prefix of the CNF translator's auxiliary atoms.
-const TSEITIN_PREFIX: &str = "!tseitin!";
+const TSEITIN_PREFIX: &str = adsmt_names::TSEITIN_PREFIX;
 
 /// Does `t` mention a variable in the CNF translator's reserved namespace?
 fn mentions_reserved_atom(t: &Term) -> bool {

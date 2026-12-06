@@ -1316,10 +1316,10 @@ fn tester_arity_and_sort_are_checked() {
 // ── #403: datatype field-selector applications ────────────────────────────────
 
 /// A field name applied as a selector rewrites onto the CANONICAL positional
-/// selector head: the goal of `pred(n) = zero` is EXACTLY the goal of
-/// `` `succ!sel0`(n) = zero `` (the canonical name is postulated at the `data`
-/// site, so the spelled-out form elaborates through the ordinary declared
-/// path — same kernel term, hash-consed `==`).
+/// selector head `!sel0.succ` — a GENERATED name (`adsmt_names::selector`),
+/// postulated at the `data` site. A user cannot spell it: `` `!sel0.succ` ``
+/// is escaped to the user's own name `!!!sel0.succ` (unknown here), and the old
+/// spelling `` `succ!sel0` `` is an ordinary user identifier, not the selector.
 #[test]
 fn selector_application_rewrites_onto_the_canonical_head() {
     let a = all_props(
@@ -1327,12 +1327,14 @@ fn selector_application_rewrites_onto_the_canonical_head() {
         0,
         1,
     );
-    let b = all_props(
-        "data Peano = zero | succ(pred: Peano)\nconst n: Peano\ngoal g: `succ!sel0`(n) = zero\n",
-        0,
-        1,
-    );
-    assert_eq!(a.goals[0], b.goals[0], "pred(n) ≡ succ!sel0(n)");
+    let sel = adsmt_ir::Term::app(adsmt_ir::Term::cnst("!sel0.succ"), adsmt_ir::Term::cnst("n"));
+    assert!(format!("{:?}", a.goals[0]).contains("!sel0.succ"), "{:?} vs {sel:?}", a.goals[0]);
+    for spelled in ["`!sel0.succ`", "`succ!sel0`"] {
+        let src = format!(
+            "data Peano = zero | succ(pred: Peano)\nconst n: Peano\ngoal g: {spelled}(n) = zero\n"
+        );
+        assert!(elaborate(&src).is_err(), "{spelled} must not reach the generated selector");
+    }
 }
 
 /// The verus corpus shape (the 33-row stage-bail root cause): a fully-qualified
@@ -1670,24 +1672,36 @@ fn decreases_cannot_launder_a_rejected_recursion() {
 /// program with ordinary names answers `sat`), and `const \`-5\`: Int` made
 /// `\`-5\` < 100` answer `unsat` for a constant the user declared opaque.
 #[test]
-fn a_numeral_spelled_identifier_is_refused() {
-    for src in [
-        "sort S\nconst `-3`: S\ngoal: `-3` = `-3`\n",
-        "const `-5`: Int\ngoal: `-5` < 100\n",
-        "const `2.5`: Real\ngoal: `2.5` > 0.0\n",
-        "sort S\nconst `42`: S\ngoal: `42` = `42`\n",
+fn a_numeral_spelled_identifier_is_a_name_not_a_literal() {
+    // Not refused any more: the face ESCAPES the identifier (`` `-3` `` is the
+    // kernel name `!!-3`), so it can never be the literal the kernel mints by
+    // provenance (`Env::is_literal`).
+    for (src, name) in [
+        ("sort S\nconst `-3`: S\ngoal: `-3` = `-3`\n", "!!-3"),
+        ("const `-5`: Int\ngoal: `-5` < 100\n", "!!-5"),
+        ("const `2.5`: Real\ngoal: `2.5` > 0.0\n", "!!2.5"),
+        ("sort S\nconst `42`: S\ngoal: `42` = `42`\n", "!!42"),
     ] {
-        match elaborate(src) {
-            Err(e) => assert!(
-                e.to_string().contains("numeral") || e.to_string().contains("digit"),
-                "must name the reason: {e}"
-            ),
-            Ok(_) => panic!("a numeral-spelled identifier must be refused: {src}"),
-        }
+        let e = elaborate(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert!(e.env.lookup(name).is_some(), "{src}: `{name}` declared");
+        assert!(!e.env.is_literal(name), "{src}: a user name is never a literal");
     }
     // Ordinary quoted identifiers — including the Verus corpus shapes — stay.
     all_props("sort S\nconst `x!`: S\nconst `r%`: S\ngoal: `x!` = `x!`\n", 0, 1);
     all_props("sort S\nconst `a-3`: S\ngoal: `a-3` = `a-3`\n", 0, 1);
+}
+
+/// A user identifier spelled like a GENERATED name is escaped, so it is the
+/// user's own constant: `` `!match.0` `` is the kernel name `!!!match.0`, and an
+/// error message names it as the user wrote it.
+#[test]
+fn a_generated_looking_identifier_is_escaped() {
+    let e = elaborate("const `!match.0`: Int\nconst `!x.0`: Int\ngoal: `!match.0` = `!x.0`\n")
+        .expect("elaborates");
+    assert!(e.env.lookup("!!!match.0").is_some() && e.env.lookup("!!!x.0").is_some());
+    let Err(err) = elaborate("goal: `!nope` > 0\n") else { panic!("must not elaborate") };
+    let err = err.to_string();
+    assert!(err.contains("`!nope`") && !err.contains("!!nope"), "{err}");
 }
 
 /// A LOCAL binding wins over a builtin name. `elab_call` dispatched builtin

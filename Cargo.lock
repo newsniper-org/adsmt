@@ -41,6 +41,7 @@ version = "1.0.0-rc.42.1"
 dependencies = [
  "adsmt-core",
  "adsmt-heuristic-checker-macros",
+ "adsmt-names",
  "adsmt-parser-lfsc-drat",
  "indexmap",
  "oxiz-proof",
@@ -74,6 +75,7 @@ dependencies = [
  "adsmt-engine",
  "adsmt-jit",
  "adsmt-lints",
+ "adsmt-names",
  "adsmt-parser-smtlib2",
  "adsmt-stalmarck",
  "adsmt-theory",
@@ -197,6 +199,7 @@ dependencies = [
  "adsmt-class",
  "adsmt-core",
  "adsmt-jit",
+ "adsmt-names",
  "adsmt-quant",
  "adsmt-theory",
  "adsmt-theory-finite-field",
@@ -259,6 +262,7 @@ name = "adsmt-ir-asp"
 version = "0.1.0"
 dependencies = [
  "adsmt-ir",
+ "adsmt-names",
 ]
 
 [[package]]
@@ -270,6 +274,7 @@ dependencies = [
  "adsmt-ir",
  "adsmt-ir-lukb",
  "adsmt-ir-smtlib",
+ "adsmt-names",
  "adsmt-theory",
 ]
 
@@ -282,6 +287,7 @@ dependencies = [
  "adsmt-engine",
  "adsmt-ir",
  "adsmt-ir-lower",
+ "adsmt-names",
  "peg",
 ]
 
@@ -290,6 +296,7 @@ name = "adsmt-ir-smtlib"
 version = "0.1.0"
 dependencies = [
  "adsmt-ir",
+ "adsmt-names",
 ]
 
 [[package]]
@@ -340,6 +347,7 @@ dependencies = [
  "adsmt-engine",
  "adsmt-ir-lower",
  "adsmt-ir-lukb",
+ "adsmt-names",
  "adsmt-theory",
 ]
 
@@ -374,6 +382,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "adsmt-names"
+version = "1.0.0-rc.42.1"
+
+[[package]]
 name = "adsmt-parser-lfsc-drat"
 version = "1.0.0-rc.42.1"
 dependencies = [
@@ -394,6 +406,7 @@ version = "1.0.0-rc.42.1"
 dependencies = [
  "adsmt-core",
  "adsmt-heuristic-checker-macros",
+ "adsmt-names",
  "indexmap",
  "thiserror 2.0.18",
 ]
@@ -404,6 +417,7 @@ version = "1.0.0-rc.42.1"
 dependencies = [
  "adsmt-cert",
  "adsmt-core",
+ "adsmt-names",
  "indexmap",
  "smallvec",
  "thiserror 2.0.18",
@@ -428,6 +442,7 @@ version = "1.0.0-rc.42.1"
 dependencies = [
  "adsmt-cert",
  "adsmt-core",
+ "adsmt-names",
  "adsmt-quant",
  "indexmap",
  "oxiz-math",

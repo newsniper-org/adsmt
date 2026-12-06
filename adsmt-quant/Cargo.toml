@@ -6,6 +6,7 @@ license.workspace = true
 description = "Quantifier handling: Miller-pattern higher-order E-matching, conflict-based, bounded enumerative"
 
 [dependencies]
+adsmt-names.workspace = true
 adsmt-core.workspace = true
 adsmt-cert.workspace = true
 thiserror.workspace = true

@@ -787,7 +787,10 @@ impl Parser<'_> {
             }
             Some(TokKind::Str(_)) => {
                 let TokKind::Str(s) = self.bump()? else { unreachable!() };
-                Ok(Term::Const(s))
+                // A string is the only way arbitrary text enters this face: it
+                // is ESCAPED (`adsmt_names::escape`), so `"5"` is not the
+                // integer 5 and `"!false"` is not the face's own `!false`.
+                Ok(Term::Const(adsmt_names::escape_owned(&s)))
             }
             _ => Err(self.unexpected("a term (a variable, a constant/constructor, an integer, or a string)")),
         }
@@ -904,7 +907,7 @@ impl Parser<'_> {
             }
             Some(TokKind::Str(_)) => {
                 let TokKind::Str(s) = self.bump()? else { unreachable!() };
-                Ok(Expr::Const(s))
+                Ok(Expr::Const(adsmt_names::escape_owned(&s)))
             }
             Some(TokKind::LParen) => {
                 self.pos += 1;
@@ -1333,6 +1336,24 @@ mod tests {
         let p = parse(r#"rebuild("main.o")."#).unwrap();
         let Item::Fact(a) = &p.items[0] else { panic!() };
         assert_eq!(a.args, vec![Term::Const("main.o".into())]);
+    }
+
+    /// A string is escaped (`adsmt_names`): `"5"` is not the integer `5` (both
+    /// used to be the kernel constant `5`), and `"!false"` is not the face's
+    /// own integrity-constraint carrier `!false`.
+    #[test]
+    fn string_literals_are_escaped_names() {
+        let p = parse(r#"p("5", 5, "!false", "a")."#).unwrap();
+        let Item::Fact(a) = &p.items[0] else { panic!() };
+        assert_eq!(
+            a.args,
+            vec![
+                Term::Const("!!5".into()),
+                Term::Int(5),
+                Term::Const("!!!false".into()),
+                Term::Const("a".into())
+            ]
+        );
     }
 
     #[test]

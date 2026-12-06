@@ -41,7 +41,8 @@ pub struct ENodeId(u32);
 
 /// Symbolic shape of an E-node — the head plus child ids. We
 /// keep heads as strings (the term's printed form for atoms,
-/// `"@app"` for applications, `"@lam:<ty>"` for lambdas) so
+/// `"!app"` for applications, `"!lam:<ty>"` for lambdas — generated names,
+/// `adsmt_names`; atoms are keyed `var:`/`const:` so they cannot meet these) so
 /// hash-consing doesn't have to depend on the full
 /// [`adsmt_core::Term`] hash. The cost is one extra string
 /// allocation per insert; in stage 3 we'll swap to an interned
@@ -307,7 +308,7 @@ impl EGraph {
             TermInner::App(f, x) => {
                 let f_id = self.add(f);
                 let x_id = self.add(x);
-                ("@app".into(), vec![f_id, x_id])
+                ("!app".into(), vec![f_id, x_id])
             }
             TermInner::Lam(v, body) => {
                 let body_id = self.add(body);
@@ -317,7 +318,7 @@ impl EGraph {
                 // structurally distinct on body id alone, which
                 // is conservative (some α-equivalent lambdas
                 // hash-cons separately).
-                (format!("@lam:{}", v.ty), vec![body_id])
+                (adsmt_names::generated(&format!("lam:{}", v.ty)), vec![body_id])
             }
         }
     }
