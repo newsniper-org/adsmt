@@ -50,6 +50,35 @@ use crate::trait_::{AssertResult, CheckResult, Literal, Theory};
 
 pub type BoundValue = (i128, bool);
 
+/// An asserted literal `(atom, polarity)`: what a Farkas bound cites as its
+/// source, so `adsmt-cert` can check the bound follows from a premise.
+type Src = (Term, bool);
+
+/// One bound of a Farkas combination, `Σ coeffs ⋈ k`, with the asserted
+/// literal it follows from (`None`: no single literal — the witness then
+/// re-checks as unverified).
+///
+/// A stored bound keeps the leaves it is the sum of (each with multiplier
+/// 1): one leaf for an asserted bound, the two-var entry's leaves plus the
+/// other variable's bound's leaves for a bound propagation DERIVED. A
+/// conflict between two stored bounds is then a Farkas combination of
+/// asserted literals, which `adsmt-cert` can check bound by bound, instead
+/// of a pair of derived bounds nothing ties to a premise.
+#[derive(Clone, Debug)]
+struct Leaf {
+    coeffs: Vec<(String, i128)>,
+    op: &'static str, // "<=" | "<" | ">=" | ">"
+    k: i128,
+    src: Option<Src>,
+}
+
+/// The leaves a stored bound is the sum of; see [`Leaf`].
+type Why = std::sync::Arc<[Leaf]>;
+
+/// The most leaves a derived bound keeps. Past it the bound has no
+/// provenance, and a conflict it takes part in re-checks as unverified.
+const MAX_LEAVES: usize = 64;
+
 /// Per-variable bounds, stored as `(lower_inclusive, upper_inclusive)`.
 #[derive(Clone, Debug)]
 #[derive(Default)]
@@ -57,6 +86,10 @@ struct Bounds {
     /// `(value, strict)`: when `strict`, the variable must be strictly above the value.
     lower: Option<BoundValue>,
     upper: Option<BoundValue>,
+    /// The leaves (asserted bounds with their literals) `lower` / `upper`
+    /// is the sum of; see [`Leaf`].
+    lower_why: Option<Why>,
+    upper_why: Option<Why>,
 }
 
 
@@ -87,6 +120,9 @@ struct TwoVar {
     /// pass copy every provenance, while an `Arc` clone is a pointer
     /// bump.
     origin: std::sync::Arc<[usize]>,
+    /// The literal this entry was asserted from; `None` for an entry
+    /// Fourier–Motzkin derived (its provenance is `origin`).
+    src: Option<Src>,
 }
 
 pub struct LinArith {
@@ -148,6 +184,19 @@ pub struct LinArith {
     /// that forgot a name would silently split one variable into two. The
     /// BOUNDS keyed by those names are scope-rolled as they always were.
     iface_names: HashMap<Term, String>,
+    /// The other direction: the term each variable name denotes (source
+    /// variables included). A Farkas witness carries it so `adsmt-cert` can
+    /// relate the witness's bounds to the asserted literals. Like
+    /// `iface_names`, a naming cache: never scope-rolled.
+    key_terms: HashMap<String, Term>,
+    /// The literal [`Theory::assert`] last processed, so every bound or
+    /// two-var entry recorded on its behalf can name it as its source.
+    /// `check` resets it to `None`: the bounds its propagation records are
+    /// derived, not asserted. (Only `assert` and `check` record bounds.)
+    cur_src: Option<Src>,
+    /// Set by two-var propagation just before it records a DERIVED bound:
+    /// the leaves that bound is the sum of. [`Self::record_bound`] takes it.
+    pending_why: Option<Why>,
     #[allow(clippy::type_complexity)]
     scope_stack: Vec<(
         HashMap<String, Bounds>,
@@ -162,12 +211,14 @@ impl LinArith {
     pub fn lia() -> Self {
         Self { name_: "LIA", bounds: HashMap::new(), two_vars: Vec::new(),
                diseqs: Vec::new(), var_diseqs: Vec::new(), conflict: None,
-               incomplete: None, iface_names: HashMap::new(), scope_stack: Vec::new() }
+               incomplete: None, iface_names: HashMap::new(), key_terms: HashMap::new(),
+               cur_src: None, pending_why: None, scope_stack: Vec::new() }
     }
     pub fn lra() -> Self {
         Self { name_: "LRA", bounds: HashMap::new(), two_vars: Vec::new(),
                diseqs: Vec::new(), var_diseqs: Vec::new(), conflict: None,
-               incomplete: None, iface_names: HashMap::new(), scope_stack: Vec::new() }
+               incomplete: None, iface_names: HashMap::new(), key_terms: HashMap::new(),
+               cur_src: None, pending_why: None, scope_stack: Vec::new() }
     }
 
     /// An arithmetic atom is about to be dropped. If the reason is that WE
@@ -366,7 +417,7 @@ impl LinArith {
     /// Returns `Some(witness)` on infeasibility.
     fn propagate_two_var_via_bounds(&mut self) -> Option<TheoryWitness> {
         let snapshot = self.two_vars.clone();
-        for tv in &snapshot {
+        for (idx, tv) in snapshot.iter().enumerate() {
             // Conceptual: `x op (k - sign*y)`.
             // To bound `x` we need bound on `sign*y`; to bound `y`
             // we need bound on `x`.
@@ -398,6 +449,16 @@ impl LinArith {
                     self.bounds.get(&tv.x).and_then(|b| b.upper).map(|(v, _)| v),
                 )
             };
+            // The leaves of the bound each of the four reads came from, in
+            // the same order: a bound derived here is the sum of `tv` and
+            // that bound (multipliers 1, 1), and records exactly that.
+            let lower_why = |v: &str| self.bounds.get(v).and_then(|b| b.lower_why.clone());
+            let upper_why = |v: &str| self.bounds.get(v).and_then(|b| b.upper_why.clone());
+            let (why_x_le, why_y_le, why_x_ge, why_y_ge) = if tv.sign > 0 {
+                (lower_why(&tv.y), lower_why(&tv.x), upper_why(&tv.y), upper_why(&tv.x))
+            } else {
+                (upper_why(&tv.y), lower_why(&tv.x), lower_why(&tv.y), upper_why(&tv.x))
+            };
             match tv.op {
                 "<=" | "<" => {
                     let strict_op = tv.op;
@@ -405,6 +466,7 @@ impl LinArith {
                         // x <= k - sign*y_v
                         match derive_bound(tv.k, tv.sign, y_v) {
                             Some(bound) => {
+                                self.pending_why = self.derived_why(idx, why_x_le.as_ref());
                                 if let Some(w) = self.record_bound(tv.x.clone(), strict_op, bound) {
                                     return Some(w);
                                 }
@@ -430,6 +492,7 @@ impl LinArith {
                         });
                         match target {
                             Some((target_op, target_k)) => {
+                                self.pending_why = self.derived_why(idx, why_y_le.as_ref());
                                 if let Some(w) = self.record_bound(tv.y.clone(), target_op, target_k) {
                                     return Some(w);
                                 }
@@ -443,6 +506,7 @@ impl LinArith {
                     if let Some(y_v) = y_for_x_ge {
                         match derive_bound(tv.k, tv.sign, y_v) {
                             Some(bound) => {
+                                self.pending_why = self.derived_why(idx, why_x_ge.as_ref());
                                 if let Some(w) = self.record_bound(tv.x.clone(), strict_op, bound) {
                                     return Some(w);
                                 }
@@ -465,6 +529,7 @@ impl LinArith {
                         });
                         match target {
                             Some((target_op, target_k)) => {
+                                self.pending_why = self.derived_why(idx, why_y_ge.as_ref());
                                 if let Some(w) = self.record_bound(tv.y.clone(), target_op, target_k) {
                                     return Some(w);
                                 }
@@ -512,9 +577,106 @@ impl LinArith {
         }
         let idx = self.two_vars.len();
         tv.origin = std::sync::Arc::from(vec![idx]);
+        tv.src = self.cur_src.clone();
         self.two_vars.push(tv);
     }
 
+
+    /// The leaves of `two_vars[idx]`: itself, citing its literal, when it was
+    /// asserted; the asserted entries it is the sum of (`origin`) when
+    /// Fourier–Motzkin derived it. Under LIA a strict entry is given in its
+    /// integer-tightened form (`< k` as `≤ k−1`), the form the bound store
+    /// reasons with and the one `adsmt-cert` re-derives by rounding.
+    fn tv_leaves(&self, idx: usize) -> Option<Vec<Leaf>> {
+        let tv = self.two_vars.get(idx)?;
+        let mut out = Vec::with_capacity(tv.origin.len());
+        for &i in tv.origin.iter() {
+            let a = self.two_vars.get(i)?;
+            // An `origin` names only asserted entries, each its own origin.
+            if a.origin.len() != 1 || a.origin[0] != i {
+                return None;
+            }
+            let (op, k) = match (self.name_ == "LIA", a.op) {
+                (true, "<") => ("<=", a.k.checked_sub(1)?),
+                (true, ">") => (">=", a.k.checked_add(1)?),
+                (_, op) => (op, a.k),
+            };
+            out.push(Leaf { coeffs: vec![(a.x.clone(), 1), (a.y.clone(), a.sign)], op, k, src: a.src.clone() });
+        }
+        Some(out)
+    }
+
+    /// The leaves of a bound propagation derives from `two_vars[idx]` and a
+    /// bound whose leaves are `other`: both lists, concatenated. `None` when
+    /// either is unknown — the bound then has no provenance — and past
+    /// [`MAX_LEAVES`], so a long propagation chain cannot make every derived
+    /// bound carry (and copy) an ever longer list.
+    fn derived_why(&self, idx: usize, other: Option<&Why>) -> Option<Why> {
+        let mut leaves = self.tv_leaves(idx)?;
+        leaves.extend(other?.iter().cloned());
+        (leaves.len() <= MAX_LEAVES).then(|| std::sync::Arc::from(leaves))
+    }
+
+    /// A Farkas witness that adds `leaves` with multiplier 1 each, with
+    /// provenance; `None` when a number does not fit the witness's `i64` or
+    /// the sum does not refute (see [`witness_refutes`]).
+    fn leaves_witness(&self, leaves: &[Leaf]) -> Option<LinArithWitness> {
+        let mut bounds = Vec::with_capacity(leaves.len());
+        let mut sources = Vec::with_capacity(leaves.len());
+        for l in leaves {
+            let mut coeffs: Vec<(String, i64)> = Vec::with_capacity(l.coeffs.len());
+            for (n, c) in &l.coeffs {
+                if *c == 0 {
+                    continue;
+                }
+                // `x + sign·y` with `x == y` is one variable.
+                match coeffs.iter_mut().find(|(m, _)| m == n) {
+                    Some((_, e)) => *e = e.checked_add(i64::try_from(*c).ok()?)?,
+                    None => coeffs.push((n.clone(), i64::try_from(*c).ok()?)),
+                }
+            }
+            coeffs.retain(|(_, c)| *c != 0);
+            let op = match l.op {
+                "<=" => BoundOp::Le,
+                "<" => BoundOp::Lt,
+                ">=" => BoundOp::Ge,
+                ">" => BoundOp::Gt,
+                _ => return None,
+            };
+            bounds.push(LinearBound { coeffs, op, rhs: i64::try_from(l.k).ok()? });
+            sources.push(l.src.clone());
+        }
+        let farkas = vec![1; bounds.len()];
+        let w = self.with_provenance(LinArithWitness { bounds, farkas, ..Default::default() }, sources);
+        witness_refutes(&w).then_some(w)
+    }
+
+    /// Attach provenance to a Farkas witness: the term behind each variable
+    /// name its bounds use, and the asserted literal behind each bound
+    /// (`sources`, same index as `bounds`; `None` for a derived bound).
+    ///
+    /// With them `adsmt-cert` checks that each bound — possibly tightened to
+    /// the integers — follows from a literal the step assumes; without them
+    /// it can check only that the bounds contradict EACH OTHER, which is why
+    /// such a witness re-checks as unverified. A name this theory cannot map
+    /// back to a term (it should not happen: every name is minted from one)
+    /// leaves the witness without provenance rather than half of it.
+    fn with_provenance(&self, mut w: LinArithWitness, sources: Vec<Option<Src>>) -> LinArithWitness {
+        let mut used: Vec<&String> = w.bounds.iter().flat_map(|b| b.coeffs.iter().map(|(n, _)| n)).collect();
+        used.sort();
+        used.dedup();
+        let vars: Option<Vec<(String, Term)>> = used
+            .into_iter()
+            .map(|n| self.key_terms.get(n).map(|t| (n.clone(), t.clone())))
+            .collect();
+        if let Some(vars) = vars
+            && sources.len() == w.bounds.len()
+        {
+            w.vars = vars;
+            w.sources = sources;
+        }
+        w
+    }
 
     /// Turn a derived entry's provenance into a Farkas witness.
     ///
@@ -538,6 +700,7 @@ impl LinArith {
         }
         let mut bounds = Vec::with_capacity(mult.len());
         let mut farkas = Vec::with_capacity(mult.len());
+        let mut sources = Vec::with_capacity(mult.len());
         for (idx, m) in mult {
             let tv = self.two_vars.get(idx)?;
             let op = match tv.op {
@@ -555,8 +718,9 @@ impl LinArith {
                 rhs: k,
             });
             farkas.push(m);
+            sources.push(tv.src.clone());
         }
-        Some(LinArithWitness { bounds, farkas })
+        Some(self.with_provenance(LinArithWitness { bounds, farkas, ..Default::default() }, sources))
     }
 
     fn fm_cross_eliminate(&mut self) -> Option<TheoryWitness> {
@@ -610,6 +774,7 @@ impl LinArith {
                         op: new_op,
                         k: new_k,
                         origin: std::sync::Arc::from(origin),
+                        src: None,
                     };
                     // Eager conflict on self-loop infeasibility.
                     if entry.x == entry.y && 1 + entry.sign == 0
@@ -724,7 +889,7 @@ impl LinArith {
     /// **Sound**: every grouped constraint genuinely bounds the same
     /// linear term, so an empty intersection is a real conflict.
     fn two_var_same_pair_conflict(&self) -> Option<TheoryWitness> {
-        for ((x, y, sign), (lower, upper)) in &self.pair_bound_groups() {
+        for ((x, y, sign), (lower, upper, lower_at, upper_at)) in &self.pair_bound_groups() {
             if let (Some((lo, lstrict)), Some((up, ustrict))) = (lower, upper)
                 && (lo > up || (lo == up && (*lstrict || *ustrict)))
             {
@@ -734,11 +899,21 @@ impl LinArith {
                 // [1, 1] — the same shape as the single-variable case,
                 // just over two columns.
                 let fits = |v: i128| i64::try_from(v).ok();
+                // Preferred: the combination of the asserted entries the two
+                // group bounds come from, each citing its literal.
+                if let (Some(li), Some(ui)) = (lower_at, upper_at)
+                    && let (Some(mut a), Some(b)) = (self.tv_leaves(*li), self.tv_leaves(*ui))
+                {
+                    a.extend(b);
+                    if let Some(w) = self.leaves_witness(&a) {
+                        return Some(TheoryWitness::LinArith(w));
+                    }
+                }
                 if let (Some(lo64), Some(up64), Some(sg)) =
                     (fits(*lo), fits(*up), fits(*sign))
                 {
                     let coeffs = vec![(x.clone(), 1i64), (y.clone(), sg)];
-                    return Some(TheoryWitness::LinArith(LinArithWitness {
+                    let w = LinArithWitness {
                         bounds: vec![
                             LinearBound {
                                 coeffs: coeffs.clone(),
@@ -752,7 +927,10 @@ impl LinArith {
                             },
                         ],
                         farkas: vec![1, 1],
-                    }));
+                        ..Default::default()
+                    };
+                    // Without provenance: re-summed, but unverified.
+                    return Some(TheoryWitness::LinArith(w));
                 }
                 let pair = if *sign < 0 { format!("{x} - {y}") } else { format!("{x} + {y}") };
                 return Some(TheoryWitness::Opaque {
@@ -775,11 +953,10 @@ vs upper ({up}, strict={ustrict}) (no structural witness: a coefficient exceeds 
     #[allow(clippy::type_complexity)]
     fn pair_bound_groups(
         &self,
-    ) -> HashMap<(String, String, i128), (Option<BoundValue>, Option<BoundValue>)> {
+    ) -> HashMap<(String, String, i128), PairBounds> {
         let is_lia = self.name_ == "LIA";
-        let mut groups: HashMap<(String, String, i128), (Option<BoundValue>, Option<BoundValue>)> =
-            HashMap::new();
-        for tv in &self.two_vars {
+        let mut groups: HashMap<(String, String, i128), PairBounds> = HashMap::new();
+        for (idx, tv) in self.two_vars.iter().enumerate() {
             let (kx, ky, op, k) = if tv.sign == -1 && tv.x > tv.y {
                 let flipped = match tv.op {
                     "<=" => ">=", "<" => ">", ">=" => "<=", ">" => "<", o => o,
@@ -795,24 +972,13 @@ vs upper ({up}, strict={ustrict}) (no structural witness: a coefficient exceeds 
             } else {
                 (tv.x.clone(), tv.y.clone(), tv.op, tv.k)
             };
-            let (lower, upper) = groups.entry((kx, ky, tv.sign)).or_default();
+            let (lower, upper, lower_at, upper_at) = groups.entry((kx, ky, tv.sign)).or_default();
+            let at = Some(idx);
             match op {
-                "<=" => {
-                    let new = (k, false);
-                    *upper = Some(upper.map_or(new, |old| tighter_upper(old, new)));
-                }
-                "<" => {
-                    let new = strict_upper(is_lia, k);
-                    *upper = Some(upper.map_or(new, |old| tighter_upper(old, new)));
-                }
-                ">=" => {
-                    let new = (k, false);
-                    *lower = Some(lower.map_or(new, |old| tighter_lower(old, new)));
-                }
-                ">" => {
-                    let new = strict_lower(is_lia, k);
-                    *lower = Some(lower.map_or(new, |old| tighter_lower(old, new)));
-                }
+                "<=" => merge_upper(upper, upper_at, (k, false), at),
+                "<" => merge_upper(upper, upper_at, strict_upper(is_lia, k), at),
+                ">=" => merge_lower(lower, lower_at, (k, false), at),
+                ">" => merge_lower(lower, lower_at, strict_lower(is_lia, k), at),
                 _ => {}
             }
         }
@@ -837,7 +1003,7 @@ vs upper ({up}, strict={ustrict}) (no structural witness: a coefficient exceeds 
         for (x, y) in &self.var_diseqs {
             // `var_diseqs` are stored canonical (x < y), matching the group key
             // for the `x − y` virtual variable (sign = −1).
-            if let Some((Some((lo, false)), Some((up, false)))) = groups.get(&(x.clone(), y.clone(), -1))
+            if let Some((Some((lo, false)), Some((up, false)), _, _)) = groups.get(&(x.clone(), y.clone(), -1))
                 && lo == up
                 && *lo == 0
             {
@@ -951,6 +1117,7 @@ vs upper ({up}, strict={ustrict}) (no structural witness: a coefficient exceeds 
         // which a Verus-style `%` identifier could spell.)
         let name = adsmt_names::fresh("if", self.iface_names.len());
         self.iface_names.insert(t.clone(), name.clone());
+        self.key_terms.insert(name.clone(), t.clone());
         Some(name)
     }
 
@@ -1202,20 +1369,24 @@ vs upper ({up}, strict={ustrict}) (no structural witness: a coefficient exceeds 
                 // `Σ (nothing) op −c` with multiplier 1 — rather than an
                 // opaque note, so `Certificate::recheck` can replay it.
                 let witness = match i64::try_from(-c) {
-                    Ok(rhs) => TheoryWitness::LinArith(LinArithWitness {
-                        bounds: vec![LinearBound {
-                            coeffs: Vec::new(),
-                            op: match op {
-                                "<=" => BoundOp::Le,
-                                "<" => BoundOp::Lt,
-                                ">=" => BoundOp::Ge,
-                                ">" => BoundOp::Gt,
-                                _ => return None,
-                            },
-                            rhs,
-                        }],
-                        farkas: vec![1],
-                    }),
+                    Ok(rhs) => TheoryWitness::LinArith(self.with_provenance(
+                        LinArithWitness {
+                            bounds: vec![LinearBound {
+                                coeffs: Vec::new(),
+                                op: match op {
+                                    "<=" => BoundOp::Le,
+                                    "<" => BoundOp::Lt,
+                                    ">=" => BoundOp::Ge,
+                                    ">" => BoundOp::Gt,
+                                    _ => return None,
+                                },
+                                rhs,
+                            }],
+                            farkas: vec![1],
+                            ..Default::default()
+                        },
+                        vec![Some((lit.term.clone(), lit.polarity))],
+                    )),
                     // Outside `i64` the witness would carry wrapped numbers.
                     Err(_) => TheoryWitness::Opaque {
                         kind: self.name_.into(),
@@ -1270,6 +1441,23 @@ vs upper ({up}, strict={ustrict}) (no structural witness: a coefficient exceeds 
     /// Returns Some(conflict_witness) if the combined bounds become
     /// infeasible.
     fn record_bound(&mut self, var: String, op: &str, k: i128) -> Option<TheoryWitness> {
+        let src = self.cur_src.clone();
+        let derived = self.pending_why.take();
+        // The leaves of the bound recorded here: the propagation's, when it
+        // derived the bound; otherwise the bound itself, in the form stored
+        // (tightened under LIA), citing the literal being asserted.
+        let why = |stored: BoundValue, lower: bool| -> Option<Why> {
+            if let Some(w) = &derived {
+                return Some(w.clone());
+            }
+            let op = match (lower, stored.1) {
+                (true, false) => ">=",
+                (true, true) => ">",
+                (false, false) => "<=",
+                (false, true) => "<",
+            };
+            Some(std::sync::Arc::from(vec![Leaf { coeffs: vec![(var.clone(), 1)], op, k: stored.0, src: src.clone() }]))
+        };
         let b = self.bounds.entry(var.clone()).or_default();
         // LIA-specific tightening: integer semantics convert strict
         // inequalities to non-strict on the next integer. `x > k`
@@ -1277,21 +1465,15 @@ vs upper ({up}, strict={ustrict}) (no structural witness: a coefficient exceeds 
         // compat audit against oxiz-math's Simplex (v0.13).
         let is_lia = self.name_ == "LIA";
         match op {
-            "<=" => {
-                let new = (k, false);
-                b.upper = Some(b.upper.map_or(new, |old| tighter_upper(old, new)));
-            }
+            "<=" => merge_upper(&mut b.upper, &mut b.upper_why, (k, false), why((k, false), false)),
             "<" => {
                 let new = strict_upper(is_lia, k);
-                b.upper = Some(b.upper.map_or(new, |old| tighter_upper(old, new)));
+                merge_upper(&mut b.upper, &mut b.upper_why, new, why(new, false));
             }
-            ">=" => {
-                let new = (k, false);
-                b.lower = Some(b.lower.map_or(new, |old| tighter_lower(old, new)));
-            }
+            ">=" => merge_lower(&mut b.lower, &mut b.lower_why, (k, false), why((k, false), true)),
             ">" => {
                 let new = strict_lower(is_lia, k);
-                b.lower = Some(b.lower.map_or(new, |old| tighter_lower(old, new)));
+                merge_lower(&mut b.lower, &mut b.lower_why, new, why(new, true));
             }
             _ => {}
         }
@@ -1311,8 +1493,16 @@ vs upper ({up}, strict={ustrict}) (no structural witness: a coefficient exceeds 
                 // bound outside that range falls back to the note rather
                 // than emitting a combination with wrapped coefficients.
                 let fits = |v: i128| i64::try_from(v).ok();
+                // Preferred: the combination of the asserted literals the two
+                // bounds are the sums of.
+                if let (Some(lw), Some(uw)) = (&b.lower_why, &b.upper_why) {
+                    let leaves: Vec<Leaf> = lw.iter().chain(uw.iter()).cloned().collect();
+                    if let Some(w) = self.leaves_witness(&leaves) {
+                        return Some(TheoryWitness::LinArith(w));
+                    }
+                }
                 if let (Some(lo64), Some(up64)) = (fits(lo), fits(up)) {
-                    return Some(TheoryWitness::LinArith(LinArithWitness {
+                    let w = LinArithWitness {
                         bounds: vec![
                             LinearBound {
                                 coeffs: vec![(var.clone(), 1)],
@@ -1326,7 +1516,10 @@ vs upper ({up}, strict={ustrict}) (no structural witness: a coefficient exceeds 
                             },
                         ],
                         farkas: vec![1, 1],
-                    }));
+                        ..Default::default()
+                    };
+                    // Without provenance: re-summed, but unverified.
+                    return Some(TheoryWitness::LinArith(w));
                 }
                 return Some(TheoryWitness::Opaque {
                     kind: self.name_.into(),
@@ -2051,9 +2244,9 @@ fn existing_dominates(
 fn norm_two_var(x: String, y: String, sign: i128, op: &'static str, k: i128) -> TwoVar {
     if sign == -1 && matches!(op, ">=" | ">") {
         let mop = if op == ">=" { "<=" } else { "<" };
-        TwoVar { x: y, y: x, sign: -1, op: mop, k: -k, origin: std::sync::Arc::from(&[][..]) }
+        TwoVar { x: y, y: x, sign: -1, op: mop, k: -k, origin: std::sync::Arc::from(&[][..]), src: None }
     } else {
-        TwoVar { x, y, sign, op, k, origin: std::sync::Arc::from(&[][..]) }
+        TwoVar { x, y, sign, op, k, origin: std::sync::Arc::from(&[][..]), src: None }
     }
 }
 
@@ -2125,6 +2318,93 @@ fn tighter_upper(a: BoundValue, b: BoundValue) -> BoundValue {
     else { (a.0, a.1 || b.1) }
 }
 
+/// A pair group's `(lower, upper, lower_at, upper_at)`, the last two the
+/// `two_vars` index each bound came from; see [`LinArith::pair_bound_groups`].
+type PairBounds = (Option<BoundValue>, Option<BoundValue>, Option<usize>, Option<usize>);
+
+/// Tighten `slot` with `new`, and keep `why_slot` describing where the
+/// CURRENT value came from: it changes exactly when the value does (a
+/// strictly tighter bound, or the same value turned strict).
+fn merge_lower<T>(slot: &mut Option<BoundValue>, why_slot: &mut Option<T>, new: BoundValue, why: Option<T>) {
+    let merged = slot.map_or(new, |old| tighter_lower(old, new));
+    if *slot != Some(merged) {
+        *slot = Some(merged);
+        *why_slot = why;
+    }
+}
+
+/// [`merge_lower`] for an upper bound.
+fn merge_upper<T>(slot: &mut Option<BoundValue>, why_slot: &mut Option<T>, new: BoundValue, why: Option<T>) {
+    let merged = slot.map_or(new, |old| tighter_upper(old, new));
+    if *slot != Some(merged) {
+        *slot = Some(merged);
+        *why_slot = why;
+    }
+}
+
+/// Does the Farkas combination re-sum to a false bound — the check
+/// `adsmt-cert` will run? A producer-side guard: a combination built from
+/// leaves that did NOT refute would make a sound certificate fail its
+/// re-check, so it is never emitted.
+fn witness_refutes(w: &LinArithWitness) -> bool {
+    if w.farkas.len() != w.bounds.len() {
+        return false;
+    }
+    let mut coeffs: BTreeMap<&str, i128> = BTreeMap::new();
+    let (mut rhs, mut strict) = (0i128, false);
+    for (b, &m) in w.bounds.iter().zip(&w.farkas) {
+        if m < 0 {
+            return false;
+        }
+        let (sign, is_strict) = match b.op {
+            BoundOp::Le => (1i128, false),
+            BoundOp::Lt => (1, true),
+            BoundOp::Ge => (-1, false),
+            BoundOp::Gt => (-1, true),
+            BoundOp::Eq | BoundOp::Ne => return false,
+        };
+        strict |= is_strict;
+        let term = |c: i64| sign.checked_mul(i128::from(c)).and_then(|x| x.checked_mul(i128::from(m)));
+        for (v, c) in &b.coeffs {
+            let e = coeffs.entry(v.as_str()).or_default();
+            match term(*c).and_then(|t| e.checked_add(t)) {
+                Some(n) => *e = n,
+                None => return false,
+            }
+        }
+        match term(b.rhs).and_then(|t| rhs.checked_add(t)) {
+            Some(n) => rhs = n,
+            None => return false,
+        }
+    }
+    coeffs.values().all(|c| *c == 0) && if strict { rhs <= 0 } else { rhs < 0 }
+}
+
+/// Every `Int`/`Real`-sorted variable in `t`, by name.
+fn collect_arith_vars(t: &Term, out: &mut HashMap<String, Term>) {
+    let mut stack = vec![t.clone()];
+    let mut seen: std::collections::HashSet<Term> = std::collections::HashSet::new();
+    while let Some(u) = stack.pop() {
+        if !seen.insert(u.clone()) {
+            continue;
+        }
+        match u.kind() {
+            TermInner::Var(v) => {
+                let ty = u.type_of().to_string();
+                if (ty == "Int" || ty == "Real") && !out.contains_key(&v.name) {
+                    out.insert(v.name.clone(), u.clone());
+                }
+            }
+            TermInner::App(f, a) => {
+                stack.push(f.clone());
+                stack.push(a.clone());
+            }
+            TermInner::Lam(_, b) => stack.push(b.clone()),
+            TermInner::Const(_) => {}
+        }
+    }
+}
+
 impl Theory for LinArith {
     fn name(&self) -> &'static str { self.name_ }
 
@@ -2151,6 +2431,13 @@ impl Theory for LinArith {
     }
 
     fn assert(&mut self, lit: Literal) -> AssertResult {
+        // Every bound and two-var entry recorded on this literal's behalf
+        // names it as its source, and every variable in it is mapped back to
+        // its term: the provenance a Farkas witness carries (see
+        // `with_provenance`). `check` clears it, so a bound its propagation
+        // DERIVES cites no source.
+        collect_arith_vars(&lit.term, &mut self.key_terms);
+        self.cur_src = Some((lit.term.clone(), lit.polarity));
         // BOTH `LinArith::lia()` and `LinArith::lra()` are registered, and
         // nothing used to keep them apart: every arithmetic atom went to both,
         // so LIA claimed atoms over `Real`. That is not merely redundant — the
@@ -2576,6 +2863,8 @@ impl Theory for LinArith {
     }
 
     fn check(&mut self) -> CheckResult {
+        // Nothing `check` records was asserted: see `cur_src`.
+        self.cur_src = None;
         // Stage 1: cross-pair FM elimination to detect chain-driven
         // inconsistencies (e.g. `x ≤ y, y ≤ z, z ≤ x - 1`).
         if let Some(w) = self.fm_cross_eliminate() {

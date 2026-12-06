@@ -111,12 +111,33 @@ pub enum EufStep {
 }
 
 /// Farkas-style witness for linear arithmetic.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// `bounds` and `farkas` alone show only that the bounds are inconsistent.
+/// They do not show that the bounds follow from what the step assumes: an
+/// integer solver hands over TIGHTENED bounds (`x > 0` over `Int` becomes
+/// `x ≥ 1`), and nothing in those two fields relates `x ≥ 1` to the
+/// hypothesis `x > 0` — or relates an invented `x ≤ 0, x ≥ 1` to anything at
+/// all. `vars` and `sources` carry that relation, and [`crate::recheck`]
+/// checks it: each bound must follow from its source literal (a positive
+/// multiple of it, weakened, or rounded to the integers when every variable
+/// in it is an `Int`), or the witness is rejected; and each source literal
+/// must be one the step's premises assert, or the step counts as unverified.
+/// A witness without them can still be re-summed, but it too counts as
+/// unverified.
+#[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct LinArithWitness {
     pub bounds: Vec<LinearBound>,
     /// Nonnegative multipliers; their dot product with `bounds` must
     /// produce an evidently false bound.
     pub farkas: Vec<i64>,
+    /// The term each variable name in `bounds` denotes. Names and terms must
+    /// both be unique.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vars: Vec<(String, Term)>,
+    /// For each bound (same index), the asserted literal `(atom, polarity)` it
+    /// was derived from, or `None` when it has no single source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Option<(Term, bool)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
