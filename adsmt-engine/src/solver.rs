@@ -1840,11 +1840,25 @@ impl Solver {
     }
 
     /// [`Self::normalize_arith`] applied to the immediate sub-terms of `t`.
+    ///
+    /// An equation whose two sides canonicalise to the SAME term is folded to
+    /// `true` (reflexivity). Canonicalisation produces exactly these —
+    /// `g(x + 0) = g(x)` becomes `g(x) = g(x)` — and leaving the atom in place
+    /// hands it to a theory that may not interpret it (an integer equation
+    /// between two applications is not LIA's, and its drop path then abstains)
+    /// when it is simply true.
     fn normalize_arith_children(t: &Term) -> Term {
         match t.kind() {
             TermInner::App(f, x) => {
                 let nf = Self::normalize_arith(f);
                 let nx = Self::normalize_arith(x);
+                if let TermInner::App(eq, lhs) = nf.kind()
+                    && let TermInner::Const(c) = eq.kind()
+                    && c.name == "="
+                    && *lhs == nx
+                {
+                    return Term::true_const();
+                }
                 if nf == *f && nx == *x {
                     return t.clone();
                 }
@@ -2181,7 +2195,21 @@ impl Solver {
         // Set when a finite-sort quantifier could not be instantiated at some
         // domain element; a later `sat` must then downgrade to `Unknown`.
         let mut finite_enumeration_incomplete = false;
-        for _round in 0..QUANTIFIER_ROUNDS {
+        // A re-check that only adds finite-sort exhaustiveness lemmas (see
+        // `add_exhaustiveness_lemmas`) does not consume a quantifier round:
+        // it adds no instance and no new non-constructor term, so it happens
+        // at most once between two counted rounds.
+        let mut round = 0usize;
+        let mut lemma_recheck = false;
+        loop {
+            if lemma_recheck {
+                lemma_recheck = false;
+            } else {
+                if round == QUANTIFIER_ROUNDS {
+                    break;
+                }
+                round += 1;
+            }
             if expired(deadline) {
                 return SatResult::Unknown {
                     reason: "rlimit exceeded".to_string(),
@@ -2205,29 +2233,17 @@ impl Solver {
                         crate::quant::HOIST_BUDGET,
                     );
                     let (quants, rest) = crate::quant::partition_quantifiers(&hoisted);
-                    let prev = instantiations.len();
-                    // Finite (enumeration) sorts: every ground term of such a
-                    // sort IS one of its constructors. The Datatypes theory
-                    // has no case split, so without this lemma a ground model
-                    // may put `c : D` outside `{A, B}` — and then a complete
-                    // enumeration of `∀x:D` over the constructors (below)
-                    // would still not be a model check. Valid in the theory
-                    // of the sort, so adding it can never fabricate `unsat`.
-                    if !self.finite_domains.is_empty() {
-                        let universe = crate::quant::collect_universe(&rest);
-                        for lemma in self.finite_exhaustiveness_lemmas(&universe) {
-                            instantiations.insert(lemma);
-                        }
-                    }
                     if quants.is_empty() {
-                        if instantiations.len() == prev {
-                            return SatResult::Sat {
-                                model: ground_model,
-                            };
+                        if self.add_exhaustiveness_lemmas(&combined, &mut instantiations) {
+                            lemma_recheck = true;
+                            continue;
                         }
-                        continue;
+                        return SatResult::Sat {
+                            model: ground_model,
+                        };
                     }
                     let universe = crate::quant::collect_universe(&rest);
+                    let prev = instantiations.len();
                     for (var, body) in &quants {
                         if expired(deadline) {
                             return SatResult::Unknown {
@@ -2258,6 +2274,21 @@ impl Solver {
                                     }
                                 }
                                 None => finite_enumeration_incomplete = true,
+                            }
+                            // Tiers 1-2 as well: not needed for completeness,
+                            // but an instance at a ground term (`p(c)` from
+                            // `∀x. p(x)`) refutes propositionally where the
+                            // enumeration needs a case split over the
+                            // exhaustiveness lemma — and the native DPLL(T)
+                            // loop is bounded. Tier 3 is subsumed by the
+                            // enumeration (and measured: adding it back over
+                            // the ground terms of the sort cost answers to
+                            // the round budget).
+                            for inst in crate::quant::instantiate_one(var, body, &universe) {
+                                instantiations.insert(self.normalize_instance(&inst));
+                            }
+                            for inst in crate::quant_conflict::conflict_instantiate(var, body, &rest) {
+                                instantiations.insert(self.normalize_instance(&inst));
                             }
                             continue;
                         }
@@ -2293,6 +2324,10 @@ impl Solver {
                         }
                     }
                     if instantiations.len() == prev {
+                        if self.add_exhaustiveness_lemmas(&combined, &mut instantiations) {
+                            lemma_recheck = true;
+                            continue;
+                        }
                         if finite_enumeration_incomplete {
                             return SatResult::Unknown {
                                 reason: "finite-sort quantifier not fully enumerated".to_string(),
@@ -2412,6 +2447,38 @@ impl Solver {
             }
         }
         Some(())
+    }
+
+    /// Before a `sat` is concluded: add the exhaustiveness lemma
+    /// `t = C₁ ∨ … ∨ Cₙ` for every ground finite-sort term `t` the checked
+    /// assertion set mentions (outside binders). Returns `true` if any lemma
+    /// was NEW — the ground check must then run again before `sat` stands.
+    ///
+    /// Why: every element of an enumeration sort IS one of its constructors,
+    /// but the Datatypes theory has no case split, so a ground model may put
+    /// `c : D` outside `{A, B}` — and then even a complete enumeration of
+    /// `∀x:D` over the constructors is not a model check. Valid in the theory
+    /// of the sort, so it can never fabricate `unsat`. Added lazily (only when
+    /// `sat` is about to be claimed) because eagerly it multiplies the case
+    /// splits the bounded native DPLL(T) loop has to make on the way to an
+    /// `unsat` that does not need it.
+    fn add_exhaustiveness_lemmas(
+        &self,
+        combined: &[(Term, bool)],
+        instantiations: &mut IndexSet<Term>,
+    ) -> bool {
+        if self.finite_domains.is_empty() {
+            return false;
+        }
+        let mut ground_terms = adsmt_quant::ematch::TermUniverse::new();
+        for (t, _) in combined {
+            gather_ground_subterms(t, &mut ground_terms);
+        }
+        let mut added = false;
+        for lemma in self.finite_exhaustiveness_lemmas(&ground_terms) {
+            added |= instantiations.insert(lemma);
+        }
+        added
     }
 
     /// The exhaustiveness lemma `t = C₁ ∨ … ∨ Cₙ` for every term `t` of
@@ -3441,6 +3508,21 @@ fn collect_forced_literals(term: &Term, polarity: bool, out: &mut Vec<(Term, boo
 /// rc.30 (Y4) — decompose `App(App(…Const(name), a₁)…, aₙ)` into
 /// `(name, [a₁, …, aₙ])`; a bare `Const(name)` yields `(name, [])`.
 /// `None` for any other head shape.
+/// Collect the sub-terms of `t` that lie OUTSIDE every binder — the ground
+/// terms an assertion actually mentions. A term under a `λ` may contain the
+/// bound variable; it becomes ground (and is collected) once instantiated.
+fn gather_ground_subterms(t: &Term, u: &mut adsmt_quant::ematch::TermUniverse) {
+    match t.kind() {
+        TermInner::Lam(..) => {}
+        TermInner::App(f, x) => {
+            u.insert(t.clone());
+            gather_ground_subterms(f, u);
+            gather_ground_subterms(x, u);
+        }
+        _ => u.insert(t.clone()),
+    }
+}
+
 fn decompose_app(t: &Term) -> Option<(String, Vec<Term>)> {
     let mut args: Vec<Term> = Vec::new();
     let mut cur = t.clone();

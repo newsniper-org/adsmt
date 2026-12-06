@@ -90,3 +90,21 @@ fn add_one_is_not_identity() {
     let r = s.check_sat();
     assert!(!matches!(r, SatResult::Unsat { .. }), "invalid goal, got {r:?}");
 }
+
+/// `∃x. g(x + 0) = g(x) ∧ g(-3) = g(-3 + 0)` is valid. Both equations
+/// canonicalise to reflexive ones and fold to `true`, so the negated goal is
+/// `∀x. ¬true ∨ ¬true`. The CNF encoder used to leave `¬true` in a disjunct
+/// as a literal over a FREE atom named `true`, and answered `sat` by assigning
+/// it false.
+#[test]
+fn folded_reflexive_equations_under_a_binder() {
+    let g = fun1("g");
+    let (x, xt) = bound("x");
+    let a = Term::mk_eq(app(&g, op("+", xt.clone(), lit(0))), app(&g, xt)).unwrap();
+    let b = Term::mk_eq(app(&g, lit(-3)), app(&g, op("+", lit(-3), lit(0)))).unwrap();
+    let goal = Term::mk_exists(x, Term::mk_and(a, b).unwrap()).unwrap();
+    let mut s = Solver::new();
+    s.assert_goal_negation(goal);
+    let r = s.check_sat();
+    assert!(matches!(r, SatResult::Unsat { .. }), "valid goal, got {r:?}");
+}
