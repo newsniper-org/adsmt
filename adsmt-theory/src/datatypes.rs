@@ -1377,7 +1377,7 @@ mod tests {
                 sort_name: sort.to_string(),
                 constructors: ctors.iter().map(|s| s.to_string()).collect(),
                 arities: vec![0, 1],
-                selectors: vec![vec![], vec![format!("{sort}!sel0")]],
+                selectors: vec![vec![], vec![adsmt_names::selector(&sort, 0)]],
                 field_sorts: vec![vec![], vec!["Int".to_string()]],
                 params: Vec::new(),
                 is_finite: false,
