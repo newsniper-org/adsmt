@@ -242,17 +242,22 @@ fn solve_collecting(
     // here too — it is the positivity of a `Nat`/`WNat` constant, a fact to
     // assume, and it used to arrive inside `goals.goals`, where the loop below
     // ran it as an independent obligation and `n = 0` refuted it.
-    let assumptions: Vec<Term> = hyps
-        .goals
-        .iter()
-        .chain(hyps.extra_hyps.iter())
-        .chain(goals.extra_hyps.iter())
-        .cloned()
-        .collect();
+    //
+    // The range axioms (`∀d. sel(d) ≥ 1`, `∀x̄. guards ⇒ f(x̄) ≥ 1`) are the
+    // same kind of fact, stated per symbol for a bounded application that sat
+    // under a binder. Both lowering calls produce them, with different
+    // generated binder names, so they are deduped up to alpha-equivalence.
+    let conventions = convention_facts(&hyps, &goals);
+    // The whole assumption set, for the delegation fallback (which renders
+    // it to SMT-LIB; provenance does not travel there).
+    #[cfg(any(feature = "oxiz", feature = "cas"))]
+    let assumptions: Vec<Term> =
+        hyps.goals.iter().cloned().chain(conventions.iter().cloned()).collect();
 
     // A lowering that had to SKIP a lower bound (a `Nat`/`WNat`-sorted
-    // application under a binder, whose `≥ lo` cannot be hoisted) hands the
-    // engine a WEAKER theory than the kernel's. Its `unsat` stands — the
+    // application under a binder, whose `≥ lo` cannot be hoisted and for
+    // whose head no range axiom could be built) hands the engine a WEAKER
+    // theory than the kernel's. Its `unsat` stands — the
     // weaker assumption set is already contradictory — but a model of it need
     // not respect the missing bound, so its `sat` is no countermodel. Any
     // skipped bound among the hypotheses taints every goal; one in a goal
@@ -263,8 +268,16 @@ fn solve_collecting(
         let sat_unreliable =
             hyps_skipped || goals.bound_skipped.get(goal_index).copied().unwrap_or(true);
         solver.push();
-        for h in &assumptions {
+        for h in &hyps.goals {
             solver.assert(h.clone());
+        }
+        // Asserted as CONVENTIONS: the same facts, but an `unsat`
+        // certificate lists their `Assume` steps (and those of their
+        // instances) in `Certificate::conventions`, so the trust header tells
+        // them apart from the program's hypotheses (owner decision Q5:
+        // positivity stays a lowering convention, tagged as such).
+        for h in &conventions {
+            solver.assert_convention(h.clone());
         }
         // `assert_goal_negation` rather than `assert(mk_not(g))`: it does
         // the same assertion AND records WHICH assumption is the negated
@@ -295,6 +308,11 @@ fn solve_collecting(
                         // `Sat`. Fall back to the shared delegation stack, exactly as
                         // `lu-smt` does; without either feature this is the historical
                         // native verdict, so behaviour is unchanged by default.
+                        if std::env::var_os("ADSMT_LUKB_DEBUG").is_some() {
+                            if let SatResult::Unknown { reason } = &native {
+                                eprintln!("[lukb-dbg] goal {goal_index}: native unknown: {reason}");
+                            }
+                        }
                         let native_conf = if matches!(native, SatResult::Sat { .. }) {
                             if sat_unreliable {
                                 if std::env::var_os("ADSMT_LUKB_DEBUG").is_some() {
@@ -327,6 +345,35 @@ fn solve_collecting(
         overall = combine_obligation(overall, goal_verdict);
     }
     SolveOutcome { verdict: UnifiedVerdict::smt(overall), certificates }
+}
+
+/// The facts the lowering ADDED to keep the refinement collapse honest — the
+/// `extra_hyps` (positivity of free `Nat`/`WNat` constants and closed bounded
+/// terms) and the `range_axioms` of both lowering calls, in that order,
+/// deduplicated (the range axioms up to alpha-equivalence: each call names its
+/// binders afresh). These are lowering conventions, not the program's own
+/// hypotheses; see the certificate marking where they are asserted.
+fn convention_facts(
+    hyps: &adsmt_ir_lower::Lowered,
+    goals: &adsmt_ir_lower::Lowered,
+) -> Vec<Term> {
+    // `extra_hyps` are hash-consed closed terms: `==` (pointer equality) is
+    // exact for them. Only the (few, per-symbol) range axioms need alpha.
+    let mut seen: std::collections::HashSet<Term> = std::collections::HashSet::new();
+    let mut out: Vec<Term> = Vec::new();
+    for t in hyps.extra_hyps.iter().chain(goals.extra_hyps.iter()) {
+        if seen.insert(t.clone()) {
+            out.push(t.clone());
+        }
+    }
+    let mut axioms: Vec<Term> = Vec::new();
+    for t in hyps.range_axioms.iter().chain(goals.range_axioms.iter()) {
+        if !axioms.iter().any(|e| e.alpha_eq(t)) {
+            axioms.push(t.clone());
+        }
+    }
+    out.extend(axioms);
+    out
 }
 
 /// The declaration context of a lowered lu-kb program.
@@ -370,8 +417,10 @@ fn lukb_signature(
         .goals
         .iter()
         .chain(hyps.extra_hyps.iter())
+        .chain(hyps.range_axioms.iter())
         .chain(goals.goals.iter())
         .chain(goals.extra_hyps.iter())
+        .chain(goals.range_axioms.iter())
     {
         for v in t.free_vars() {
             let (params, result) = split_fun_type(&v.ty);
@@ -811,7 +860,9 @@ fn empty_refinement(
         for d in hyps.datatypes.iter().chain(goals.datatypes.iter()) {
             s.declare_datatype(d.clone());
         }
-        for t in low.goals.iter().chain(low.extra_hyps.iter()) {
+        // The range axioms are true facts like the positivity hypotheses;
+        // only an `Unsat` is acted on here, and true facts cannot fake one.
+        for t in low.goals.iter().chain(low.extra_hyps.iter()).chain(low.range_axioms.iter()) {
             s.assert(t.clone());
         }
         if matches!(s.check_sat(), SatResult::Unsat { .. }) {

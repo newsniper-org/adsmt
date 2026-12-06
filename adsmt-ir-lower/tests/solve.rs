@@ -19,7 +19,7 @@ fn verdict(src: &str) -> SatResult {
     for d in lowered.datatypes {
         assert!(s.declare_datatype(d), "engine accepts the datatype declaration");
     }
-    for g in lowered.goals {
+    for g in lowered.goals.into_iter().chain(lowered.extra_hyps).chain(lowered.range_axioms) {
         s.assert(g);
     }
     match s.check_sat() {

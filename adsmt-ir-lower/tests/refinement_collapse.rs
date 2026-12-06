@@ -37,7 +37,7 @@ fn verdict(env: &Env, goals: &[Term]) -> SatResult {
     // `extra_hyps` are ASSUMPTIONS, so a caller must assert them alongside —
     // the same merge the lu-kb driver does. (They used to arrive inside
     // `goals`, which is what made a goal-only `Nat` constant a false `sat`.)
-    for g in lowered.goals.into_iter().chain(lowered.extra_hyps) {
+    for g in lowered.goals.into_iter().chain(lowered.extra_hyps).chain(lowered.range_axioms) {
         s.assert(g);
     }
     match s.check_sat() {
