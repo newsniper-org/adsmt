@@ -270,6 +270,23 @@ Verus/AIR's internal mangled names **faithfully** rather than mangling them
 (which would be *more* lossy than SMT-LIB — the opposite of the surface's
 purpose).
 
+*Quoted identifiers and generated names (2026-12-06).* Because a quoted
+identifier takes any text, it can spell a name the toolchain generates or a
+numeral. The elaborator therefore ESCAPES every identifier before it becomes a
+kernel name (`adsmt_names::escape`, applied to a clone of the parsed module so
+the print/parse round trip is untouched): a name that starts with `!` or is
+numeral-shaped (a leading digit, or `-` then a digit) becomes `!!` + name, any
+other name is unchanged. Generated names live in the reserved namespace `!…`
+(never `!!…`): the lowering's binders `!x.N`, the canonical selectors
+`!sel{i}.{ctor}`, the elaborator's `!arg.N` / `!solve.N` / `!match.N` /
+`!self`, the engine's Skolem constants `!sk.{hint}.{n}`, … So
+`` `x!0` ``, `` `!x.0` ``, `` `5` `` and `` `-3` `` are all accepted and are all
+the user's own constants — `` `5` `` is no longer refused, and is never the
+literal 5 (a literal is a literal by provenance, `Env::is_literal`).
+Diagnostics print the user's spelling. A user can no longer reach a canonical
+selector by spelling it (`` `succ!sel0` `` used to be one); a named field is
+the way to apply a selector.
+
 ### 3b. The term grammar (the centrepiece)
 
 Precedence, loosest → tightest (all left-assoc unless noted):
@@ -481,7 +498,8 @@ needed) and human-readable.
   (`adsmt-ir-lukb`): `data Peano = zero | succ(pred: Peano)` /
   `data Lst = nil | cons(head: Int, tail: Lst)` → kernel `declare_inductive`
   (non-parametric/non-indexed; named-or-positional fields; selector names are
-  surface sugar — the solver lowering synthesizes positional `{ctor}!sel{i}`);
+  surface sugar — the solver lowering synthesizes positional `!sel{i}.{ctor}`,
+a generated name; it was `{ctor}!sel{i}` until 2026-12-06);
   and `fn f(x: T): U = body` → kernel `define` (`Modality::Def`, δ-unfolded at
   lowering) vs the signature-only `postulate`. Lexer `data` kw + `|`; a
   **recursive** `fn` body was rejected in THIS slice (the kernel `fix` came
@@ -1188,8 +1206,9 @@ f(n + 1)                 expected `Nat`, found `Int`
 
 The last line follows from an integer literal having sort `Int`: `n + 1` is an
 `Int` sum, and so `fn s(x: Nat): Nat = x + 1` is refused as well. The kernel
-admits a numeral-spelled constant at `Int` and `Real` only, so today no
-literal, `0` included, is a `Nat` or a `WNat`; an integer literal is an `Int`
+mints a literal at `Int` or `Real` only (`theory::int_literal` /
+`real_literal`, marked `Env::is_literal`), so today no literal, `0` included,
+is a `Nat` or a `WNat`; an integer literal is an `Int`
 and a decimal one a `Real`.
 
 **Literal sorts: decided, not implemented.** The owner has decided
