@@ -6,6 +6,7 @@ license.workspace = true
 description = "DPLL(T) main loop with incremental push/pop, theory combination glue, and the public Solver API"
 
 [dependencies]
+adsmt-names.workspace = true
 adsmt-core.workspace = true
 adsmt-cert.workspace = true
 adsmt-theory.workspace = true

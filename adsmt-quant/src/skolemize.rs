@@ -33,7 +33,11 @@ static SKOLEM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn fresh_skolem_name(hint: &str) -> String {
     let n = SKOLEM_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("@sk_{hint}_{n}")
+    // `!sk.{hint}.{n}` — the reserved generated namespace (`adsmt_names`): every
+    // face escapes a user identifier that starts with `!`, so no user symbol
+    // can be this Skolem constant. (It was `@sk_{hint}_{n}`, which a user
+    // could declare and so flip an `exists` to a contradiction.)
+    adsmt_names::generated(&format!("sk.{hint}.{n}"))
 }
 
 /// Reset the global Skolem counter. Tests use this to keep generated
@@ -260,7 +264,7 @@ mod tests {
         if let TermInner::App(head, arg) = s.kind() {
             assert_eq!(*head, pred("P"));
             if let TermInner::Var(v) = arg.kind() {
-                assert!(v.name.starts_with("@sk_x_"));
+                assert!(v.name.starts_with("!sk.x."));
                 assert_eq!(v.ty, a_sort());
             } else {
                 panic!("expected Skolem constant under predicate");
@@ -286,7 +290,7 @@ mod tests {
         if let TermInner::App(_p_head, sk_app) = inner.kind() {
             if let TermInner::App(sk_head, y_arg) = sk_app.kind() {
                 if let TermInner::Var(sk_v) = sk_head.kind() {
-                    assert!(sk_v.name.starts_with("@sk_x_"));
+                    assert!(sk_v.name.starts_with("!sk.x."));
                     let (dom, cod) = sk_v.ty.dest_fun().expect("Skolem fn type");
                     assert_eq!(dom, a_sort());
                     assert_eq!(cod, a_sort());

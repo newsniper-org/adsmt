@@ -946,10 +946,10 @@ vs upper ({up}, strict={ustrict}) (no structural witness: a coefficient exceeds 
         if let Some(n) = self.iface_names.get(t) {
             return Some(n.clone());
         }
-        // The `%` prefix cannot collide with a source variable: the surfaces
-        // that reach here spell such names backtick-quoted, and this store is
-        // keyed by the resulting `Var::name`, which never begins with `%if#`.
-        let name = format!("%if#{}%", self.iface_names.len());
+        // `!if.N` is in the reserved generated namespace (`adsmt_names`): every
+        // face escapes a user name that starts with `!`. (It was `%if#N%`,
+        // which a Verus-style `%` identifier could spell.)
+        let name = adsmt_names::fresh("if", self.iface_names.len());
         self.iface_names.insert(t.clone(), name.clone());
         Some(name)
     }

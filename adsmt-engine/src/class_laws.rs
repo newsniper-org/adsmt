@@ -140,7 +140,7 @@ fn skolemize_prenex_universals(goal: &Term) -> Term {
         // parser likewise represents `(declare-const a Int)` as a `Var`), so a
         // `const`-shaped Skolem would be ignored by LinArith and the atom would
         // come back uninterpreted.
-        let sk = Term::var(&format!("!classlaw.sk.{}.{n}", v.name), v.ty.clone());
+        let sk = Term::var(&adsmt_names::generated(&format!("classlaw.sk.{}.{n}", v.name)), v.ty.clone());
         n += 1;
         sigma.insert(Arc::new(v), sk);
         t = body;

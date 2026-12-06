@@ -225,7 +225,7 @@ impl Encoded {
 /// assertions (a per-call counter would alias different sub-formulas
 /// under the same name — unsound, see the module docs).
 fn aux_var_for(t: &Term) -> Term {
-    Term::var(&format!("!tseitin!{t}"), adsmt_core::Type::bool_())
+    Term::var(&format!("{}{t}", adsmt_names::TSEITIN_PREFIX), adsmt_core::Type::bool_())
 }
 
 /// Rewrite a **Bool-sorted** equality `(= a b)` into the equivalent

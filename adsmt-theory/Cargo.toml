@@ -6,6 +6,7 @@ license.workspace = true
 description = "Theory trait, polite combination framework, and theory implementations (UF / LIA / LRA / BV / Arrays / Datatypes)"
 
 [dependencies]
+adsmt-names.workspace = true
 adsmt-core.workspace = true
 adsmt-cert.workspace = true
 adsmt-quant.workspace = true
