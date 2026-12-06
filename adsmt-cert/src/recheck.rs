@@ -58,6 +58,14 @@ pub enum TrustSource {
     Theory(String),
     /// A user-supplied / abducted assumption — constraint (3)(C).
     Assumed,
+    /// A hypothesis the LOWERING asserted, not the program: an `Assume`
+    /// step listed in [`Certificate::conventions`] (the `Nat`/`WNat`
+    /// refinement positivity, closed sum/product bounds, per-symbol range
+    /// axioms and their instances). Re-derived like any `Assume` — it is a
+    /// premise of the final sequent — and tallied here so a reader sees
+    /// that the result rests on the lowering's convention as well as on the
+    /// program's own hypotheses.
+    Convention,
 }
 
 /// What a successful re-check found.
@@ -89,6 +97,13 @@ impl RecheckReport {
             .count()
     }
 
+    /// Premises marked as lowering conventions
+    /// ([`TrustSource::Convention`]). Not part of [`Self::trust_counts`],
+    /// whose printed shape is fixed.
+    pub fn conventions(&self) -> usize {
+        self.trusted.iter().filter(|(_, t)| matches!(t, TrustSource::Convention)).count()
+    }
+
     /// Trust sources counted by kind, for the acceptance criterion's
     /// oracle tally: `(theory, instance, assumed)`.
     ///
@@ -102,6 +117,8 @@ impl RecheckReport {
             match t {
                 TrustSource::TheoryVerified(_) | TrustSource::Theory(_) => theory += 1,
                 TrustSource::Assumed => assumed += 1,
+                // Counted apart: see [`Self::conventions`].
+                TrustSource::Convention => {}
             }
         }
         (theory, 0, assumed)
@@ -127,6 +144,8 @@ pub enum RecheckError {
     MisnumberedStep(u32, usize),
     #[error("step s{step}: the {kind} witness does not check out: {why}")]
     WitnessRejected { step: u32, kind: &'static str, why: String },
+    #[error("step s{0} is marked as a lowering convention but is not an Assume step")]
+    BadConvention(u32),
     #[error("step s{step}: an instance step for `{relation}` cannot be checked (its sub-proofs and conclusion are not bound to anything), so the certificate is refused")]
     UncheckedInstance { step: u32, relation: String },
 }
@@ -142,6 +161,15 @@ impl Certificate {
     pub fn recheck(&self) -> Result<RecheckReport, RecheckError> {
         let mut trusted = Vec::new();
         let mut structural = 0usize;
+
+        // A convention mark names an `Assume` — anything else would let the
+        // mark relabel a derived step (or a theory oracle) as a premise.
+        for c in &self.conventions {
+            match self.steps.get(c.0 as usize) {
+                Some(s) if matches!(s.body, StepBody::Assume(_)) => {}
+                _ => return Err(RecheckError::BadConvention(c.0)),
+            }
+        }
 
         for (idx, step) in self.steps.iter().enumerate() {
             if step.id.0 as usize != idx {
@@ -220,6 +248,9 @@ impl Certificate {
                     let derived = derive(id, body, &parent)?;
                     check_matches(id, rule_name(body), &derived, &step.result)?;
                     structural += 1;
+                    if self.is_convention(step.id) {
+                        trusted.push((step.id, TrustSource::Convention));
+                    }
                 }
             }
         }
@@ -1359,6 +1390,23 @@ offline, {} taken on faith",
             let _ = writeln!(out, "{comment}     - s{} (see `adsmt_assumed_s{}`)", id.0, id.0);
         }
     }
+    // Premises the LOWERING asserted (the Nat/WNat refinement collapse
+    // re-stating the carrier bounds). Printed only when present, so a
+    // certificate without them keeps its header byte for byte.
+    let conventions = rep.conventions();
+    if conventions > 0 {
+        let _ = writeln!(
+            out,
+            "{comment}   {conventions} LOWERING-CONVENTION premise(s) — Nat/WNat \
+bounds the lowering asserted (the kernel's typing, restated), not the program's \
+hypotheses"
+        );
+        for (id, src) in &rep.trusted {
+            if matches!(src, TrustSource::Convention) {
+                let _ = writeln!(out, "{comment}     - s{}", id.0);
+            }
+        }
+    }
     out
 }
 
@@ -1589,6 +1637,44 @@ mod tests {
     }
     fn p() -> Term {
         Term::var("p", Type::bool_())
+    }
+
+    /// A lowering-convention mark: tallied apart, rendered, serialised only
+    /// when present, and refused on a non-`Assume` step.
+    #[test]
+    fn a_convention_mark_is_tallied_rendered_and_checked() {
+        let mut b = CertBuilder::default();
+        let h: ProofHandle = r::assume(&mut b, p()).unwrap();
+        let plain = b.snapshot(h.step());
+        let plain_header = trust_summary(&plain, "--");
+        b.mark_convention(h.step());
+        b.mark_convention(h.step()); // idempotent
+        let cert = b.snapshot(h.step());
+        assert_eq!(cert.conventions, vec![h.step()]);
+        let rep = cert.recheck().expect("re-checks");
+        assert_eq!(rep.conventions(), 1);
+        assert_eq!(rep.trust_counts(), (0, 0, 0), "not a user assumption");
+        assert_eq!(rep.structural_steps, 1, "still an ASSUME premise");
+        let header = trust_summary(&cert, "--");
+        assert!(header.contains("1 LOWERING-CONVENTION premise(s)"), "{header}");
+        assert!(header.starts_with(&plain_header), "an unmarked header is unchanged");
+        assert!(!plain_header.contains("CONVENTION"), "{plain_header}");
+        assert!(crate::emit::emit_certificate(&cert).contains(":convention)"));
+        assert!(!crate::emit::emit_certificate(&plain).contains(":convention"));
+        let lean = crate::lean_emit::emit_lean(&cert);
+        assert!(lean.contains("Lowering-convention premises"), "{lean}");
+        // wire: absent when empty (old shape), round-trips when present
+        let j = serde_json::to_string(&plain).unwrap();
+        assert!(!j.contains("conventions"), "{j}");
+        let back: crate::canonical::Certificate =
+            serde_json::from_str(&serde_json::to_string(&cert).unwrap()).unwrap();
+        assert_eq!(back.conventions, cert.conventions);
+        // a mark on a non-Assume step is refused
+        let mut b = CertBuilder::default();
+        let rf = r::refl(&mut b, &x()).unwrap();
+        b.mark_convention(rf.step());
+        let bad = b.snapshot(rf.step());
+        assert!(matches!(bad.recheck(), Err(RecheckError::BadConvention(_))));
     }
 
     #[test]

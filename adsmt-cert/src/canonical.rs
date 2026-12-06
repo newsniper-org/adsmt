@@ -829,9 +829,39 @@ pub struct Certificate {
     /// never to "assume the goal is whatever".
     #[serde(default)]
     pub goal_step: Option<StepId>,
+    /// The [`StepBody::Assume`] steps whose proposition is a **lowering
+    /// convention** rather than a hypothesis the program wrote.
+    ///
+    /// The lu-kb lowering collapses the refinement carriers `Nat`/`WNat` to
+    /// `Int` and re-asserts what the collapse forgets: the positivity of a
+    /// `Nat` constant (`c ≥ 1`), the carrier bound of a closed sum or product,
+    /// and the per-symbol range axiom of a `Nat`-valued selector or function
+    /// (`∀d. sel(d) ≥ 1`). Each is TRUE of the kernel program — it is the
+    /// kernel's own typing, restated — but it is ASSERTED by the lowering,
+    /// not derived, so a certificate that leans on one rests on the
+    /// lowering's convention (owner decision: positivity stays a lowering
+    /// convention, tagged as such). Without this field those steps were
+    /// indistinguishable from the program's hypotheses.
+    ///
+    /// A quantifier instance of a convention (an instance of a range axiom)
+    /// is a convention too and is listed here.
+    ///
+    /// Invariant: every id names an `Assume` step (checked by
+    /// [`Certificate::recheck`]). Empty — the default, and what an older
+    /// certificate deserialises to — means "no step is marked", i.e. the
+    /// behaviour before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conventions: Vec<StepId>,
 }
 
 impl Certificate {
+    /// Is step `id` marked as a lowering convention (see
+    /// [`Certificate::conventions`])?
+    #[must_use]
+    pub fn is_convention(&self, id: StepId) -> bool {
+        self.conventions.contains(&id)
+    }
+
     pub fn final_sequent(&self) -> Option<&Sequent> {
         self.steps.get(self.conclusion.0 as usize).map(|s| &s.result)
     }
@@ -939,6 +969,9 @@ pub struct CertBuilder {
     /// consumer has to guess the declarations back out of the terms,
     /// which cannot recover arities, selectors, or unmentioned sorts.
     pub(crate) signature: Signature,
+    /// `Assume` steps marked as lowering conventions. See
+    /// [`Certificate::conventions`].
+    pub(crate) conventions: Vec<StepId>,
 }
 
 impl CertBuilder {
@@ -1113,6 +1146,14 @@ impl CertBuilder {
         self.goal_step
     }
 
+    /// Mark an `Assume` step as a lowering convention (see
+    /// [`Certificate::conventions`]). Idempotent.
+    pub fn mark_convention(&mut self, step: StepId) {
+        if !self.conventions.contains(&step) {
+            self.conventions.push(step);
+        }
+    }
+
     pub fn finalize(self, conclusion: StepId) -> Certificate {
         Certificate {
             signature: Signature::default(),
@@ -1121,6 +1162,7 @@ impl CertBuilder {
             mid_blocks: self.mid_blocks,
             pattern_markers: self.pattern_markers,
             goal_step: self.goal_step,
+            conventions: self.conventions,
         }
     }
 
@@ -1136,6 +1178,7 @@ impl CertBuilder {
             mid_blocks: self.mid_blocks.clone(),
             pattern_markers: self.pattern_markers.clone(),
             goal_step: self.goal_step,
+            conventions: self.conventions.clone(),
         }
     }
 

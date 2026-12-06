@@ -107,6 +107,7 @@ fn per_itp_emit_signatures_compile() {
         // Added 2026-09-01 — which `Assume` is the negated goal. `None`
         // here because this surface-freeze cert has no steps at all.
         goal_step: None,
+        conventions: Vec::new(),
         // Added 2026-09-05 — the declaration context (constraint (1)
         // rule 1). Empty here: this cert declares nothing.
         signature: Default::default(),
