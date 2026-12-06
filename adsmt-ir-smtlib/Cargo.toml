@@ -9,4 +9,5 @@ description = "The SMT-LIB-3.0 surface face for adsmt-ir — parse + elaborate S
 # the adsmt-ir kernel, so a face bug can only ever be *rejected*, never trusted.
 # Zero-dependency (a hand-written S-expression parser).
 [dependencies]
+adsmt-names.workspace = true
 adsmt-ir = { path = "../adsmt-ir" }

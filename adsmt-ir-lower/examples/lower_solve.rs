@@ -2,8 +2,11 @@
 //! closing 후검증 gate): read an SMT-LIB script from stdin, run it through the
 //! REAL pipeline — `adsmt-ir-smtlib` face → checked kernel `Env` → `lower` →
 //! adsmt-core terms → `adsmt-engine::Solver` — and print the verdict
-//! (`sat` / `unsat` / `unknown`). A face/elaborate rejection or a lowering
-//! abstain (`Unlowerable`) prints `unknown` (the sound whole-query degrade).
+//! (`sat` / `unsat` / `unknown`) — one line per `(check-sat)`, each decided on
+//! the assertions IN SCOPE at that command (`push`/`pop` are real), or one line
+//! for the final assertion set when the script has no `(check-sat)`. A
+//! face/elaborate rejection prints a single `unknown`; a lowering abstain
+//! (`Unlowerable`) prints `unknown` for that check (the sound degrade).
 //!
 //! Paired with `z3_differential.py` — the **three-way** gate that generates
 //! random face-fragment scripts and decides each by THIS pipeline, the native
@@ -16,6 +19,7 @@
 use std::io::Read;
 
 use adsmt_engine::{SatResult, Solver};
+use adsmt_ir::{Env, Term};
 use adsmt_ir_lower::lower;
 use adsmt_ir_smtlib::elaborate;
 
@@ -25,14 +29,23 @@ fn main() {
         println!("unknown");
         return;
     }
-    println!("{}", solve(&src));
+    for line in solve(&src) {
+        println!("{line}");
+    }
 }
 
-fn solve(src: &str) -> &'static str {
+fn solve(src: &str) -> Vec<&'static str> {
     let Ok(e) = elaborate(src) else {
-        return "unknown"; // face rejected the script — sound (no verdict claimed)
+        return vec!["unknown"]; // face rejected the script — sound (no verdict claimed)
     };
-    let Ok(lowered) = lower(&e.env, &e.goals) else {
+    if e.checks.is_empty() {
+        return vec![decide(&e.env, &e.goals)];
+    }
+    e.checks.iter().map(|c| decide(&c.env, &c.goals)).collect()
+}
+
+fn decide(env: &Env, goals: &[Term]) -> &'static str {
+    let Ok(lowered) = lower(env, goals) else {
         return "unknown"; // Unlowerable subterm ⇒ whole-query abstain
     };
     // A goal lowered with a skipped lower bound (a `Nat`/`WNat` application

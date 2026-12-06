@@ -34,6 +34,10 @@ impl Sexpr {
 impl fmt::Display for Sexpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            // an escaped user symbol prints as the user wrote it (`|5|`).
+            Sexpr::Atom(s) if adsmt_names::is_escaped(s) => {
+                write!(f, "{}", adsmt_names::smtlib_user_symbol(s))
+            }
             Sexpr::Atom(s) => write!(f, "{s}"),
             Sexpr::List(xs) => {
                 write!(f, "(")?;
@@ -72,8 +76,15 @@ enum Tok {
 }
 
 /// Tokenize: skip whitespace and `;`-to-end-of-line comments; recognize
-/// `(` / `)`; `|…|` quoted symbols (verbatim, no nesting); `"…"` strings
-/// (with `""` as an escaped quote); everything else is a simple-symbol run.
+/// `(` / `)`; `|…|` quoted symbols (no nesting); `"…"` strings (with `""` as
+/// an escaped quote); everything else is a simple-symbol run.
+///
+/// **Symbols are escaped here** (`adsmt_names::escape`), once, for the whole
+/// face: a symbol that starts with `!` or is numeral-shaped becomes `!!` +
+/// symbol, so `|5|` is a NAME, never the numeral `5` (which stays an unquoted
+/// digit-leading token the elaborator reads as a literal), and `|!x.0|` is
+/// never a generated name. `|and|` and `and` remain the same symbol, as SMT-LIB
+/// says. The one exempt token is the bare `!` (the annotation operator).
 fn tokenize(src: &str) -> Result<Vec<(usize, Tok)>, ParseError> {
     let b = src.as_bytes();
     let mut i = 0;
@@ -107,7 +118,7 @@ fn tokenize(src: &str) -> Result<Vec<(usize, Tok)>, ParseError> {
                 }
                 let s = std::str::from_utf8(&b[from..i])
                     .map_err(|_| ParseError { at: start, msg: "invalid UTF-8 in quoted symbol".into() })?;
-                out.push((start, Tok::Atom(s.to_string())));
+                out.push((start, Tok::Atom(adsmt_names::escape_owned(s))));
                 i += 1; // closing |
             }
             b'"' => {
@@ -148,7 +159,15 @@ fn tokenize(src: &str) -> Result<Vec<(usize, Tok)>, ParseError> {
                 }
                 let s = std::str::from_utf8(&b[start..i])
                     .map_err(|_| ParseError { at: start, msg: "invalid UTF-8 in token".into() })?;
-                out.push((start, Tok::Atom(s.to_string())));
+                // a digit-leading run is a numeral/decimal token (not a symbol);
+                // `!` alone is the annotation operator; every other run is a
+                // symbol and is escaped like a quoted one.
+                let tok = if s == "!" || s.starts_with(|c: char| c.is_ascii_digit()) {
+                    s.to_string()
+                } else {
+                    adsmt_names::escape_owned(s)
+                };
+                out.push((start, Tok::Atom(tok)));
             }
         }
     }
@@ -221,6 +240,13 @@ mod tests {
         let xs = parse_all("(|a b| \"hello\")").unwrap();
         let l = xs[0].as_list().unwrap();
         assert_eq!(l[0], Sexpr::Atom("a b".into())); // |a b| → the symbol `a b`
+        // a quoted numeral / `!`-leading symbol is an escaped NAME; the bare
+        // numeral stays the literal token, `!` the annotation operator.
+        let z = parse_all("(|5| 5 |!x.0| !y ! |and| and)").unwrap();
+        let z = z[0].as_list().unwrap();
+        let atoms: Vec<&str> = z.iter().map(|a| a.as_atom().unwrap()).collect();
+        assert_eq!(atoms, ["!!5", "5", "!!!x.0", "!!!y", "!", "and", "and"]);
+        assert_eq!(z[0].to_string(), "|5|");
         assert_eq!(l[1], Sexpr::Atom("\"hello\"".into())); // string kept quoted
         // `""` inside a string is one escaped `"`: source `"a""b"` ⇒ a"b.
         let y = parse_all("\"a\"\"b\"").unwrap();

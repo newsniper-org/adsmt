@@ -26,12 +26,15 @@ pub enum FaceError {
 }
 
 impl fmt::Display for FaceError {
+    /// Symbols are escaped inside the face (`adsmt_names::escape`); the message
+    /// is unescaped so the user reads their own spelling.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FaceError::Parse(e) => write!(f, "{e}"),
-            FaceError::Unsupported(m) => write!(f, "unsupported: {m}"),
-            FaceError::Kernel(e) => write!(f, "kernel rejected: {e}"),
-        }
+        let s = match self {
+            FaceError::Parse(e) => format!("{e}"),
+            FaceError::Unsupported(m) => format!("unsupported: {m}"),
+            FaceError::Kernel(e) => format!("kernel rejected: {e}"),
+        };
+        f.write_str(&adsmt_names::unescape_in_text(&s))
     }
 }
 

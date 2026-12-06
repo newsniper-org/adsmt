@@ -29,8 +29,23 @@ use crate::sexpr::Sexpr;
 /// of asserted goals (each a kernel-checked `Prop`).
 #[derive(Debug)]
 pub struct Elaborated {
+    /// The environment at the END of the script (after every `pop`).
     pub env: Env,
-    /// The asserted formulas, in order — each a closed term of type `Prop`.
+    /// The assertions in scope at the END of the script, in order — each a
+    /// closed term of type `Prop`. For a script without `push`/`pop` this is
+    /// every assertion.
+    pub goals: Vec<Term>,
+    /// One entry per `(check-sat)`, in order: the environment and the
+    /// assertion set IN SCOPE at that command. A consumer decides each on its
+    /// own — a popped assertion is not part of any later check.
+    pub checks: Vec<CheckSat>,
+}
+
+/// The query a `(check-sat)` poses: the assertions in scope at that point,
+/// under the declarations in scope at that point.
+#[derive(Debug, Clone)]
+pub struct CheckSat {
+    pub env: Env,
     pub goals: Vec<Term>,
 }
 
@@ -41,12 +56,26 @@ pub fn elaborate(src: &str) -> Result<Elaborated, FaceError> {
     for cmd in &cmds {
         e.command(cmd)?;
     }
-    Ok(Elaborated { env: e.env, goals: e.goals })
+    Ok(Elaborated { env: e.env, goals: e.goals, checks: e.checks })
+}
+
+/// What a `(push)` saves and the matching `(pop)` restores: declarations
+/// (the kernel `Env` cannot retract an admission, so the scope keeps the
+/// pre-push copy), parametric templates, and how many assertions were live.
+#[derive(Clone)]
+struct Scope {
+    env: Env,
+    param_dts: HashMap<String, ParamDt>,
+    goals_len: usize,
 }
 
 struct Elaborator {
     env: Env,
     goals: Vec<Term>,
+    /// The `push` stack (innermost last).
+    scopes: Vec<Scope>,
+    /// Recorded `(check-sat)` queries.
+    checks: Vec<CheckSat>,
     /// Parametric datatypes (`(declare-datatypes ((List 1) …) ((par (T) …) …))`
     /// members with arity > 0). These are **not** admitted to the kernel — they
     /// are *templates* to be monomorphized at a nested container-application
@@ -60,6 +89,7 @@ struct Elaborator {
 /// A stored, **not-yet-admitted** parametric datatype template (the SMT-LIB
 /// `(par (T1 …) ((ctor (sel sort) …) …))` form). [`Elaborator::specialize`]
 /// monomorphizes it at concrete arguments into a fresh kernel mutual member.
+#[derive(Clone)]
 struct ParamDt {
     /// The formal type parameters (`T1 …`), substituted at a specialization.
     params: Vec<String>,
@@ -134,16 +164,60 @@ impl Elaborator {
         // int2real; all `open`). NOT the lu-kb-only Nat/WNat/pow/odd/prime —
         // those are not SMT-LIB symbols (a user may declare a `Nat` datatype).
         adsmt_ir::theory::install_int_real(&mut env)?;
-        Ok(Elaborator { env, goals: Vec::new(), param_dts: HashMap::new() })
+        Ok(Elaborator {
+            env,
+            goals: Vec::new(),
+            scopes: Vec::new(),
+            checks: Vec::new(),
+            param_dts: HashMap::new(),
+        })
     }
 
     fn command(&mut self, cmd: &Sexpr) -> Result<(), FaceError> {
         let xs = cmd.as_list().ok_or_else(|| unsupported(format!("not a command: {cmd}")))?;
         let head = xs.first().and_then(Sexpr::as_atom).unwrap_or("");
         match head {
-            // ignored (no semantic effect on slice 1's job)
-            "set-logic" | "set-info" | "set-option" | "check-sat" | "exit" | "push" | "pop"
-            | "get-model" | "get-value" | "get-unsat-core" | "echo" | "reset" => Ok(()),
+            // ignored (no effect on the assertion set)
+            "set-logic" | "set-info" | "set-option" | "exit" | "get-model" | "get-value"
+            | "get-unsat-core" | "echo" => Ok(()),
+            // Scopes are REAL: these used to be no-ops, so a popped assertion
+            // stayed asserted and `(push)(assert (= x 1))(pop)(assert (= x 2))`
+            // came back `unsat`.
+            "push" => {
+                for _ in 0..scope_count(xs, "push")? {
+                    self.scopes.push(Scope {
+                        env: self.env.clone(),
+                        param_dts: self.param_dts.clone(),
+                        goals_len: self.goals.len(),
+                    });
+                }
+                Ok(())
+            }
+            "pop" => {
+                for _ in 0..scope_count(xs, "pop")? {
+                    let s = self
+                        .scopes
+                        .pop()
+                        .ok_or_else(|| unsupported("pop: more pops than pushes"))?;
+                    self.env = s.env;
+                    self.param_dts = s.param_dts;
+                    self.goals.truncate(s.goals_len);
+                }
+                Ok(())
+            }
+            "check-sat" => {
+                self.checks.push(CheckSat { env: self.env.clone(), goals: self.goals.clone() });
+                Ok(())
+            }
+            // everything goes — the recorded checks stay (they were posed).
+            "reset" => {
+                let fresh = Elaborator::new()?;
+                self.env = fresh.env;
+                self.goals.clear();
+                self.scopes.clear();
+                self.param_dts.clear();
+                Ok(())
+            }
             "declare-sort" => self.declare_sort(xs),
             "declare-const" => self.declare_const(xs),
             "declare-fun" => self.declare_fun(xs),
@@ -410,6 +484,7 @@ impl Elaborator {
         let subst: HashMap<&str, &Sexpr> =
             template.params.iter().map(String::as_str).zip(&site.args).collect();
         let suffix = mangle(&site.head, &site.args);
+        let name = mono_name(&site.head, &site.args);
         let mut ctors = Vec::new();
         for (cname, fields) in &template.ctors {
             let mut tele = Vec::new();
@@ -419,10 +494,10 @@ impl Elaborator {
             }
             // mangle the ctor name so distinct specializations are disjoint
             // (else the kernel's DuplicateConst rejects the second `cons`).
-            ctors.push((format!("{cname}#{suffix}"), tele, Vec::new()));
+            ctors.push((adsmt_names::generated(&format!("ctor.{cname}#{suffix}")), tele, Vec::new()));
         }
         Ok(MutualMember {
-            name: suffix,
+            name,
             params: vec![],
             indices: vec![],
             sort: Univ::Type(0),
@@ -919,7 +994,7 @@ impl Mono {
                  non-regular nesting)"
             )));
         }
-        let name = mangle(&head, &args);
+        let name = mono_name(&head, &args);
         if self.members.insert(name.clone()) {
             // a genuinely new specialization.
             self.count += 1;
@@ -954,6 +1029,13 @@ impl Mono {
 /// checked `declare_mutual`, whose `DuplicateConst` gate refuses any collision as
 /// a clean [`FaceError::Kernel`] (see the `slice3a_mangle_collision_*` test),
 /// never a trusted ill-typed term.
+/// The kernel name of the specialization `head(args)`: a GENERATED name
+/// (`!dt.List#Tree`, `adsmt_names`), so no user symbol — not even `|List#Tree|`
+/// — can be it. Its constructors are `!ctor.{cname}#{mangle}`.
+fn mono_name(head: &str, args: &[Sexpr]) -> String {
+    adsmt_names::generated(&format!("dt.{}", mangle(head, args)))
+}
+
 fn mangle(head: &str, args: &[Sexpr]) -> String {
     let mut s = head.to_string();
     for a in args {
@@ -1078,6 +1160,16 @@ fn canonical_real(s: &str) -> Option<String> {
         if ci.is_empty() { "0" } else { ci },
         if cf.is_empty() { "0" } else { cf },
     ))
+}
+
+/// The level count of `(push n)` / `(pop n)` (`1` when omitted).
+fn scope_count(xs: &[Sexpr], what: &str) -> Result<usize, FaceError> {
+    match xs.get(1).and_then(Sexpr::as_atom) {
+        None => Ok(1),
+        Some(n) => n
+            .parse::<usize>()
+            .map_err(|_| unsupported(format!("{what}: expected a numeral, got `{n}`"))),
+    }
 }
 
 /// The `i`-th element of `xs` as a symbol, for command `what`.
