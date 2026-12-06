@@ -12,6 +12,7 @@ description = "The lu-kb-successor unified surface face for adsmt-ir — a non-S
 # lexer's token stream.
 [dependencies]
 peg = "0.8.6"
+adsmt-names = { path = "../adsmt-names" }
 adsmt-ir = { path = "../adsmt-ir" }
 # the type-relation layer: Eq-gated `=` + PartialEq/UpCast-resolved cross-sort
 # unification (F2 of docs/design/EQ_ORD_UPCAST_RELATIONS.md).

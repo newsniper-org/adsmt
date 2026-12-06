@@ -270,6 +270,7 @@ dependencies = [
  "adsmt-ir",
  "adsmt-ir-lukb",
  "adsmt-ir-smtlib",
+ "adsmt-names",
  "adsmt-theory",
 ]
 
@@ -282,6 +283,7 @@ dependencies = [
  "adsmt-engine",
  "adsmt-ir",
  "adsmt-ir-lower",
+ "adsmt-names",
  "peg",
 ]
 
@@ -372,6 +374,10 @@ dependencies = [
  "lu-rule",
  "stamp",
 ]
+
+[[package]]
+name = "adsmt-names"
+version = "1.0.0-rc.42.1"
 
 [[package]]
 name = "adsmt-parser-lfsc-drat"

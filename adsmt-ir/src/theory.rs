@@ -64,7 +64,7 @@
 //! See `~/AD1/docs/design/LUKB_SUCCESSOR_SURFACE.md` (§7, §9) for the surface
 //! design this backs.
 
-use crate::{Env, Modality, Term, TypeError, postulate};
+use crate::{Env, Term, TypeError};
 
 // ── sort names ──────────────────────────────────────────────────────────
 pub const INT: &str = "Int";
@@ -228,31 +228,38 @@ pub fn arith_installed(env: &Env) -> bool {
     env.lookup(INT).is_some()
 }
 
-/// Idempotently postulate an **integer numeral** as an opaque `open` constant of
+/// Idempotently mint an **integer numeral** as an opaque `open` constant of
 /// sort `Int`, returning the term `Const(canonical)`. `canonical` must already be
 /// the canonical decimal spelling (e.g. `"42"`); the face is responsible for
-/// canonicalising `#x2A` / leading-zero / sign forms before calling. SMT-LIB
-/// simple symbols cannot begin with a digit, so an all-digit name never clashes
-/// with a user symbol. The literal is opaque to the kernel; its numeric *value*
-/// is recovered only at the CIC→HOL lowering (which reads the all-digit name).
+/// canonicalising `#x2A` / leading-zero / sign forms before calling.
+///
+/// The constant carries the literal mark ([`Env::is_literal`]): a consumer
+/// reads the number off the name only when the mark is there. A user
+/// identifier cannot reach this spelling — every face escapes a numeral-shaped
+/// user name (`adsmt_names::escape`), and a numeral-spelled name that is
+/// already declared WITHOUT the mark is refused rather than reused.
 pub fn int_literal(env: &mut Env, canonical: &str) -> Result<Term, TypeError> {
     literal(env, canonical, INT)
 }
 
-/// Idempotently postulate a **real/decimal numeral** as an opaque `open` constant
+/// Idempotently mint a **real/decimal numeral** as an opaque `open` constant
 /// of sort `Real` (e.g. canonical `"3.14"`). See [`int_literal`].
 pub fn real_literal(env: &mut Env, canonical: &str) -> Result<Term, TypeError> {
     literal(env, canonical, REAL)
 }
 
 fn literal(env: &mut Env, canonical: &str, sort: &str) -> Result<Term, TypeError> {
-    if let Some(decl) = env.lookup(canonical) {
-        // Re-use an already-postulated literal; guard the (face-level) invariant
-        // that the same spelling is always the same sort.
-        debug_assert!(matches!(decl.modality, Modality::Open));
-        return Ok(Term::cnst(canonical));
+    if env.lookup(canonical).is_some() {
+        // Re-use an already-minted literal — but only a literal: a constant of
+        // the same spelling that some other path declared is not this number.
+        if env.is_literal(canonical) {
+            return Ok(Term::cnst(canonical));
+        }
+        return Err(TypeError::DuplicateConst(format!(
+            "{canonical} (declared, but not as the numeral)"
+        )));
     }
-    postulate(env, canonical, Term::cnst(sort))?;
+    crate::check::postulate_literal(env, canonical, Term::cnst(sort))?;
     Ok(Term::cnst(canonical))
 }
 

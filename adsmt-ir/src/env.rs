@@ -215,6 +215,14 @@ pub enum AdmissionStep {
     /// same name and type is NOT a theory symbol: provenance, not spelling,
     /// is what a consumer (the CIC→HOL lowering) may interpret.
     TheoryPostulate { name: String, ty: Term },
+    /// A **numeric literal**: an `open` constant minted by
+    /// [`theory::int_literal`](crate::theory::int_literal) /
+    /// [`theory::real_literal`](crate::theory::real_literal), named by its
+    /// canonical numeral spelling at `Int` / `Real`. Replay re-admits it through
+    /// the same checked path and re-marks it ([`Env::is_literal`]). A plain
+    /// [`Postulate`](Self::Postulate) of a numeral-spelled name is NOT a literal:
+    /// a numeral is a number by provenance, not by spelling.
+    Literal { name: String, ty: Term },
     /// A [`declare_inductive_indexed`](crate::declare_inductive_indexed) call
     /// (the non-indexed [`declare_inductive`](crate::declare_inductive)
     /// records here too, with an empty index telescope).
@@ -268,6 +276,10 @@ pub struct Env {
     /// removes it, so a name in this set always resolves to the declaration the
     /// installer made.
     theory: HashSet<String>,
+    /// The numeric literals minted by the kernel's literal admitter (see
+    /// [`Env::is_literal`]). Same discipline as [`theory`](Self::theory): only
+    /// the admitter inserts, and a raw [`declare`](Self::declare) removes.
+    literals: HashSet<String>,
     /// The conversion memo (the §8 algebraic-JIT cache) — cleared on every
     /// state mutation, reset on clone. See [`Memo`].
     memo: Memo,
@@ -295,6 +307,21 @@ impl Env {
     /// journal carries it ([`AdmissionStep::TheoryPostulate`]).
     pub fn is_theory_symbol(&self, name: &str) -> bool {
         self.theory.contains(name)
+    }
+
+    /// Whether `name` is a numeric literal minted by
+    /// [`theory::int_literal`](crate::theory::int_literal) /
+    /// [`theory::real_literal`](crate::theory::real_literal) — the PROVENANCE a
+    /// consumer must check before reading a number off a constant's name. A
+    /// numeral spelling alone is not enough: a face that lets a user quote an
+    /// identifier can spell `5`, and that `5` is the user's constant.
+    pub fn is_literal(&self, name: &str) -> bool {
+        self.literals.contains(name)
+    }
+
+    /// Mark `name` as a numeric literal (only `check::postulate_literal`).
+    pub(crate) fn mark_literal(&mut self, name: &str) {
+        self.literals.insert(name.to_string());
     }
 
     /// Mark `name` as a theory symbol. Only the kernel's theory admitter
@@ -345,6 +372,7 @@ impl Env {
         // Whatever `name` is now, it is no longer what a theory installer
         // admitted (the theory admitter re-marks it right after this call).
         self.theory.remove(&name);
+        self.literals.remove(&name);
         self.decls.insert(name, decl);
     }
 

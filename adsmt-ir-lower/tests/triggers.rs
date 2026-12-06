@@ -48,11 +48,11 @@ fn two_binder_guarded_forall_lowers_triggers_in_the_same_frame() {
     assert_eq!(lt.groups[0].len(), 1);
     // the pattern's bound variables are the SAME fresh binders the body
     // quantifies (the head `f` is itself a free `Var` — declared symbols
-    // lower as Vars — so filter to the fresh `x!N` binder namespace).
+    // lower as Vars — so filter to the fresh `!x.N` binder namespace).
     let (v1, inner) = dest_forall(&l.goals[0]);
     let (v2, _body) = dest_forall(&inner);
     let mut pat_vars: Vec<String> =
-        var_names(&lt.groups[0][0]).into_iter().filter(|n| n.starts_with("x!")).collect();
+        var_names(&lt.groups[0][0]).into_iter().filter(|n| n.starts_with("!x.")).collect();
     pat_vars.sort();
     let mut binders = vec![v1.name.clone(), v2.name.clone()];
     binders.sort();

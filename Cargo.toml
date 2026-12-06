@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "adsmt-names",
     "adsmt-core",
     "adsmt-cert",
     # CAS backend integration — the untrusted-oracle re-check core (docs/design/
@@ -135,6 +136,7 @@ license = "BSD-2-Clause OR Apache-2.0 OR LGPL-2.1-or-later"
 rust-version = "1.96"
 
 [workspace.dependencies]
+adsmt-names = { path = "adsmt-names" }
 adsmt-core = { path = "adsmt-core" }
 adsmt-cert = { path = "adsmt-cert" }
 adsmt-cas = { path = "adsmt-cas" }

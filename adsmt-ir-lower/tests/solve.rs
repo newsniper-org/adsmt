@@ -300,8 +300,8 @@ fn match_lowers_to_tester_selector_encoding() {
     // exactly the surviving succ clause (semantically identical, and the
     // engine no longer sees the literal `true` as a free atom).
     assert!(!s.contains("true"), "the tautological zero clause folds away: {s}");
-    assert!(s.contains("x = succ (succ!sel0 x)"), "succ tester via equality + selector: {s}");
-    assert!(s.contains("succ!sel0 x = zero"), "succ branch reads the field via the selector: {s}");
+    assert!(s.contains("x = succ (!sel0.succ x)"), "succ tester via equality + selector: {s}");
+    assert!(s.contains("!sel0.succ x = zero"), "succ branch reads the field via the selector: {s}");
 }
 
 /// A **data-valued** match (`match x with zero => zero | succ n => n : Nat`)
@@ -379,18 +379,18 @@ fn match_stays_sat_when_consistent() {
     assert!(matches!(kernel_verdict(&env, &goals), SatResult::Sat { .. }), "expected sat");
 }
 
-// ── #403: field-selector APPLICATIONS (the canonical `{ctor}!sel{i}` head) ──
+// ── #403: field-selector APPLICATIONS (the canonical `!sel{i}.{ctor}` head) ──
 // The lukb face rewrites a surface field application `pred(x)` onto the
-// canonical positional selector `succ!sel0(x)`; `try_selector` lowers that
+// canonical positional selector `!sel0.succ(x)`; `try_selector` lowers that
 // head as a `Const` leaf (the `lower_match` idiom). These drive the same
 // congruence verdict as the `match` tests — through the DIRECT selector
 // application rather than the match encoding.
 
 fn sel0_of_succ(a: Term) -> Term {
-    Term::app(Term::cnst("succ!sel0"), a)
+    Term::app(Term::cnst("!sel0.succ"), a)
 }
 
-/// `x = succ zero ∧ succ!sel0(x) ≠ zero` is **unsat** — the selector reduces
+/// `x = succ zero ∧ !sel0.succ(x) ≠ zero` is **unsat** — the selector reduces
 /// through the congruence `x ~ succ zero` (the #330 gate), exactly as in the
 /// match encoding. A `Var`-leaf mis-lowering would leave the selector an
 /// uninterpreted function and read `sat` here, so this verdict also pins the
@@ -405,7 +405,7 @@ fn selector_application_reaches_a_sound_unsat_through_congruence() {
     assert!(matches!(kernel_verdict(&env, &goals), SatResult::Unsat { .. }), "expected unsat");
 }
 
-/// The **sat** control: `succ!sel0(x) = zero` alone is satisfiable (`x = zero`
+/// The **sat** control: `!sel0.succ(x) = zero` alone is satisfiable (`x = zero`
 /// leaves the selector unconstrained; `x = succ zero` satisfies it directly) —
 /// the selector dispatch does not over-constrain into a spurious unsat.
 #[test]
@@ -416,7 +416,7 @@ fn selector_application_stays_sat_when_consistent() {
 }
 
 /// Fidelity: the canonical selector head lowers as an APPLICATION to the
-/// lowered argument (the engine-recognized `{ctor}!sel{i}` spelling).
+/// lowered argument (the engine-recognized `!sel{i}.{ctor}` spelling).
 #[test]
 fn selector_application_lowers_to_the_canonical_application() {
     let env = nat_env();
@@ -424,17 +424,17 @@ fn selector_application_lowers_to_the_canonical_application() {
         lower(&env, &[eq_nat(sel0_of_succ(Term::cnst("x")), zero())]).expect("lowers");
     assert_eq!(lowered.goals.len(), 1);
     let s = format!("{}", lowered.goals[0]);
-    assert!(s.contains("succ!sel0 x"), "the canonical selector applies to x: {s}");
+    assert!(s.contains("!sel0.succ x"), "the canonical selector applies to x: {s}");
 }
 
-/// A NEAR-MISS spelling (`succ!sel01` is NOT the canonical `succ!sel1`) must
+/// A NEAR-MISS spelling (`!sel01.succ` is NOT the canonical `!sel1.succ`) must
 /// not silently alias onto a selector the engine declares — it falls through
 /// to the generic dispatch (here: unknown function → a sound abstain).
 #[test]
 fn selector_near_miss_spelling_falls_through() {
     let env = nat_env();
     let goals =
-        [eq_nat(Term::app(Term::cnst("succ!sel01"), Term::cnst("x")), zero())];
+        [eq_nat(Term::app(Term::cnst("!sel01.succ"), Term::cnst("x")), zero())];
     assert!(lower(&env, &goals).is_err(), "a near-miss selector name must not lower as a selector");
 }
 

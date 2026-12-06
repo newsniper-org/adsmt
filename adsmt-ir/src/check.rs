@@ -450,6 +450,38 @@ pub(crate) fn postulate_theory(env: &mut Env, name: &str, ty: Term) -> Result<()
     Ok(())
 }
 
+/// Admit a **numeric literal**: an `open` constant named by its canonical
+/// numeral spelling at `Int` (integer spelling) or `Real` (decimal spelling),
+/// recorded as [`AdmissionStep::Literal`] and marked ([`Env::is_literal`]).
+///
+/// Crate-private: only [`theory::int_literal`](crate::theory::int_literal) /
+/// [`theory::real_literal`](crate::theory::real_literal) (and the bank replay
+/// of their journal steps) reach it, so no face or user declaration can mint a
+/// literal. The spelling/sort pair is re-validated here, so a crafted journal
+/// step cannot mark anything else.
+///
+/// [`AdmissionStep::Literal`]: crate::env::AdmissionStep::Literal
+pub(crate) fn postulate_literal(env: &mut Env, name: &str, ty: Term) -> Result<(), TypeError> {
+    let want = if name.contains('.') { crate::theory::REAL } else { crate::theory::INT };
+    let ok = is_numeral_spelling(name)
+        && matches!(ty.kind(), crate::term::TermKind::Const(c) if c == want);
+    if !ok {
+        return Err(TypeError::Mismatch {
+            expected: format!("a numeral spelling at `{want}`"),
+            found: format!("`{name}` : {ty}"),
+        });
+    }
+    if env.lookup(name).is_some() {
+        return Err(TypeError::DuplicateConst(name.to_string()));
+    }
+    let ctx = Ctx::new();
+    infer_univ(env, &ctx, &ty)?;
+    env.record(crate::env::AdmissionStep::Literal { name: name.to_string(), ty: ty.clone() });
+    env.declare(name.to_string(), Decl { ty, modality: Modality::Open });
+    env.mark_literal(name);
+    Ok(())
+}
+
 /// Convenience: infer the type of a closed term in the empty context.
 pub fn type_of(env: &Env, t: &Term) -> Result<Term, TypeError> {
     infer(env, &Ctx::new(), t)

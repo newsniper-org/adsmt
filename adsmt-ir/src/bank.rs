@@ -68,7 +68,7 @@ const MAGIC: [u8; 8] = *b"ADIR-BNK";
 /// Wire-format version of the journal encoding. Bump on any change to the
 /// codec (a new `AdmissionStep` / `Term` variant, a field, a tag). A bank with
 /// an unknown version is rejected (⇒ fall through), never mis-decoded.
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 /// A constructor input list — `(ctor name, arg telescope, idx exprs)` per
 /// constructor — matching [`IndSpec::ctors`].
 type CtorTriples = Vec<(String, Vec<Term>, Vec<Term>)>;
@@ -298,6 +298,11 @@ impl Writer {
                 self.str(name);
                 self.term(ty);
             }
+            AdmissionStep::Literal { name, ty } => {
+                self.u8(6);
+                self.str(name);
+                self.term(ty);
+            }
             AdmissionStep::Inductive(s) => {
                 self.u8(2);
                 self.indspec(s);
@@ -472,6 +477,7 @@ impl<'a> Reader<'a> {
             },
             1 => AdmissionStep::Postulate { name: self.str()?, ty: self.term(0)? },
             5 => AdmissionStep::TheoryPostulate { name: self.str()?, ty: self.term(0)? },
+            6 => AdmissionStep::Literal { name: self.str()?, ty: self.term(0)? },
             2 => AdmissionStep::Inductive(self.indspec()?),
             3 => {
                 let n = self.usize()?;
@@ -536,6 +542,10 @@ fn replay(steps: &[AdmissionStep]) -> Result<Env, BankError> {
             // the theory mark is re-derived on load like everything else.
             AdmissionStep::TheoryPostulate { name, ty } => {
                 crate::check::postulate_theory(&mut env, name, ty.clone())
+            }
+            // Re-validated (numeral spelling at its sort) and re-marked.
+            AdmissionStep::Literal { name, ty } => {
+                crate::check::postulate_literal(&mut env, name, ty.clone())
             }
             AdmissionStep::Inductive(s) => crate::inductive::declare_inductive_indexed(
                 &mut env,

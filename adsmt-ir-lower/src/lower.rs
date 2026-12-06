@@ -107,6 +107,11 @@ pub struct Lowered {
     /// renderer's recursion recognizes it by `==`). Advisory metadata: absent
     /// for every quantifier whose kernel triggers could not be honored.
     pub triggers: HashMap<CTerm, LoweredTriggers>,
+    /// The next unused fresh-name index (`!x.N`). Pass it to
+    /// [`lower_with_triggers_from`] when lowering a SECOND goal list of the same
+    /// query (hypotheses, then goals), so the generated binder names stay
+    /// distinct across both calls instead of restarting at `!x.0`.
+    pub next_fresh: usize,
 }
 
 /// One lowered quantifier's trigger annotation: the telescope arity its
@@ -140,9 +145,22 @@ pub fn lower_with_triggers(
     goals: &[Term],
     triggers: &TriggerMap,
 ) -> Result<Lowered, LowerError> {
+    lower_with_triggers_from(env, goals, triggers, 0)
+}
+
+/// [`lower_with_triggers`] with the fresh-name counter starting at
+/// `first_fresh` — the [`Lowered::next_fresh`] of an earlier call over the
+/// same query, so generated binder names are monotone across a whole driver
+/// session (the target hash-conses a `Var` by name and sort).
+pub fn lower_with_triggers_from(
+    env: &Env,
+    goals: &[Term],
+    triggers: &TriggerMap,
+    first_fresh: usize,
+) -> Result<Lowered, LowerError> {
     let lw = Lowerer {
         env,
-        counter: Cell::new(0),
+        counter: Cell::new(first_fresh),
         extra_hyps: RefCell::new(Vec::new()),
         seen_refinement_consts: RefCell::new(HashSet::new()),
         seen_refinement_apps: RefCell::new(HashSet::new()),
@@ -204,7 +222,8 @@ pub fn lower_with_triggers(
             (fold_bool_lits(&k), LoweredTriggers { arity: v.arity, groups })
         })
         .collect();
-    Ok(Lowered { datatypes, goals: out, extra_hyps, triggers, bound_skipped })
+    let next_fresh = lw.counter.get();
+    Ok(Lowered { datatypes, goals: out, extra_hyps, triggers, bound_skipped, next_fresh })
 }
 
 impl Lowered {
@@ -438,9 +457,10 @@ impl Lowerer<'_> {
     fn fresh(&self) -> String {
         let n = self.counter.get();
         self.counter.set(n + 1);
-        // `!` cannot appear in an SMT-LIB simple symbol the face elaborates, so
-        // a fresh name never collides with a user one.
-        format!("x!{n}")
+        // A generated name (`!x.N`, the reserved namespace of `adsmt_names`):
+        // every face escapes a user identifier that starts with `!`, so no
+        // user name is spelled like this.
+        adsmt_names::fresh("x", n)
     }
 
     /// The kernel typing context (binder sorts, innermost last) from `frames`.
@@ -465,6 +485,7 @@ impl Lowerer<'_> {
                 AdmissionStep::Define { .. }
                 | AdmissionStep::Postulate { .. }
                 | AdmissionStep::TheoryPostulate { .. }
+                | AdmissionStep::Literal { .. }
                 | AdmissionStep::MutualDefine(_) => {}
             }
         }
@@ -484,7 +505,7 @@ impl Lowerer<'_> {
     }
 
     /// One kernel inductive spec → an engine `DatatypeDecl`. Selector names are
-    /// **synthesized** positionally (`{ctor}!sel{i}`) — the canonical spelling
+    /// **synthesized** positionally (`!sel{i}.{ctor}`, `adsmt_names::selector`) — the canonical spelling
     /// [`Self::lower_match`]'s tester encoding and [`Self::try_selector`]'s
     /// field-selector dispatch (#403) both emit, and the engine's datatype
     /// theory reduces (`sel(C(..a..)) = a_i`, #330); a `!`-tagged name cannot
@@ -519,7 +540,7 @@ impl Lowerer<'_> {
             }
             let n = u32::try_from(fields.len())
                 .map_err(|_| unl(format!("constructor `{cname}` has too many fields")))?;
-            selectors.push((0..fields.len()).map(|i| format!("{cname}!sel{i}")).collect());
+            selectors.push((0..fields.len()).map(|i| adsmt_names::selector(cname, i)).collect());
             field_sorts.push(fs);
             arities.push(n);
             constructors.push(cname.clone());
@@ -819,7 +840,7 @@ impl Lowerer<'_> {
         let mut testers = Vec::with_capacity(minors.len());
         for (j, (cname, fields, _ix)) in spec.ctors.iter().enumerate() {
             let sels: Vec<Term> = (0..fields.len())
-                .map(|i| Term::app(Term::cnst(format!("{cname}!sel{i}")), major.clone()))
+                .map(|i| Term::app(Term::cnst(adsmt_names::selector(cname, i)), major.clone()))
                 .collect();
             let mut cur = minors[j].clone();
             for s in &sels {
@@ -855,7 +876,14 @@ impl Lowerer<'_> {
             }
             _ => {}
         }
-        if name.parse::<i128>().is_ok() {
+        // A numeral is a literal by PROVENANCE, never by spelling — a user
+        // constant spelled `5` is that user's constant. Two producers exist:
+        // `theory::int_literal` (marked, `Env::is_literal`) and the kernel's
+        // own ground folds (`whnf` of `Int.add 2 1` is the constant `3`, which
+        // nothing declared). A numeral-spelled name that IS declared without the
+        // mark is neither, and lowers as the declared constant below.
+        let minted = self.env.is_literal(name) || self.env.lookup(name).is_none();
+        if minted && name.parse::<i128>().is_ok() {
             let int_ty = CType::const_("Int", CKind::Type);
             return Ok(CTerm::const_(name, int_ty));
         }
@@ -869,7 +897,7 @@ impl Lowerer<'_> {
                         "bare function / constructor symbol `{name}` used as a value (higher-order)"
                     )));
                 }
-                let leaf_t = leaf(name, ty, &decl.modality);
+                let leaf_t = leaf(name, ty, &decl.modality, self.env.is_literal(name));
                 // Nat/WNat refinement-collapse (§3c free-variable case): a free
                 // `Nat`/`WNat` constant lowered to a free `Int` Var needs its
                 // positivity asserted (the sort-collapse forgets it otherwise →
@@ -915,7 +943,7 @@ impl Lowerer<'_> {
             // name (from its `DatatypeDecl`).
             Modality::Open | Modality::Constructor => {
                 let fty = self.lower_sort(&decl.ty)?;
-                let mut cur = leaf(&name, fty, &decl.modality);
+                let mut cur = leaf(&name, fty, &decl.modality, self.env.is_literal(&name));
                 for a in &args {
                     let ca = self.lower_term(a, frames)?;
                     cur = CTerm::app(cur, ca)
@@ -934,7 +962,7 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Dispatch a **canonical selector** application `{ctor}!sel{i}(t)` (#403),
+    /// Dispatch a **canonical selector** application `!sel{i}.{ctor}(t)` (#403),
     /// or `Ok(None)` when `name` does not have the exact canonical shape /
     /// `ctor` is not a declared constructor of a non-parametric datatype /
     /// `i` is out of the constructor's field range — falling through keeps the
@@ -942,7 +970,7 @@ impl Lowerer<'_> {
     /// lowers as its own declared function. The head lowers as a **`Const`
     /// leaf** — the exact idiom [`Self::lower_match`] uses for its synthesized
     /// selector applications — because the engine already declares
-    /// `{ctor}!sel{i}` via the `DatatypeDecl` ([`Self::spec_to_decl`]); a
+    /// `!sel{i}.{ctor}` via the `DatatypeDecl` ([`Self::spec_to_decl`]); a
     /// `Var` leaf here would make the render emit a colliding duplicate
     /// `declare-fun`. The lukb face postulates the canonical name `Open` (so
     /// kernel `infer` types the elaborated term), which is why this hook must
@@ -953,13 +981,11 @@ impl Lowerer<'_> {
         args: &[Term],
         frames: &mut Vec<Frame>,
     ) -> Result<Option<CTerm>, LowerError> {
-        let Some((cname, idx)) = name.rsplit_once("!sel") else { return Ok(None) };
-        let Ok(i) = idx.parse::<usize>() else { return Ok(None) };
-        // exact canonical spelling only (`sel01` is NOT `sel1` — the engine
-        // declares the latter; a near-miss must not silently alias onto it).
-        if idx != i.to_string() {
-            return Ok(None);
-        }
+        // exact canonical spelling only (`!sel01.C` is NOT `!sel1.C` — the
+        // engine declares the latter; a near-miss must not silently alias onto
+        // it). The spelling is generated (`adsmt_names::selector`), so a user
+        // symbol can never take this path.
+        let Some((cname, i)) = adsmt_names::parse_selector(name) else { return Ok(None) };
         let Some(decl) = self.env.lookup(cname) else { return Ok(None) };
         if !matches!(decl.modality, Modality::Constructor) {
             return Ok(None);
@@ -1407,7 +1433,7 @@ impl Lowerer<'_> {
             let mut sels = Vec::with_capacity(fields.len());
             for (i, f) in fields.iter().enumerate() {
                 let fsort = self.lower_sort(f)?;
-                let sel = format!("{cname}!sel{i}");
+                let sel = adsmt_names::selector(cname, i);
                 let sel_app = capp(CTerm::const_(&sel, cfun(major_sort.clone(), fsort)?), major_c.clone())?;
                 // The minor's field binder IS this selector application, so a
                 // `Nat`/`WNat` field is a `Nat`/`WNat`-sorted term like the one
@@ -2185,8 +2211,9 @@ fn fold_int_binop(op: &str, x: i128, y: i128) -> Option<CTerm> {
 
 /// A nullary value / applied-function head → the **same adsmt-core leaf the
 /// native SMT-LIB parser** (`convert_symbol`) produces: a **numeric literal**
-/// (its name leads with a digit — and SMT-LIB simple symbols cannot, so this
-/// never misfires on a user symbol) or a **datatype constructor** is a `Const`
+/// (`literal` = the kernel's literal mark, `Env::is_literal` — provenance, not
+/// the spelling: a user constant quoted as `5` is that user's `Var`) or a
+/// **datatype constructor** is a `Const`
 /// (the arith / datatype theories recognise it by name); every other declared
 /// `open` symbol is a free **`Var`**. This distinction is load-bearing for the
 /// arith theory: `LinArith::parse_comparison` only claims `(< x k)` when `x` is
@@ -2194,10 +2221,8 @@ fn fold_int_binop(op: &str, x: i128, y: i128) -> Option<CTerm> {
 /// would leave its comparisons uninterpreted → a sound but useless `Unknown`).
 /// EUF is indifferent (congruence handles either), which is why the EUF/datatype
 /// slices worked before this fix.
-fn leaf(name: &str, ty: CType, modality: &Modality) -> CTerm {
-    if matches!(modality, Modality::Constructor)
-        || name.starts_with(|c: char| c.is_ascii_digit())
-    {
+fn leaf(name: &str, ty: CType, modality: &Modality, literal: bool) -> CTerm {
+    if matches!(modality, Modality::Constructor) || literal {
         CTerm::const_(name, ty)
     } else {
         CTerm::var(name, ty)

@@ -76,7 +76,10 @@ pub fn elaborate_with_prover(src: &str, prover: &dyn LawProver) -> Result<Elabor
 }
 
 fn elaborate_impl(src: &str, prover: Option<&dyn LawProver>) -> Result<Elaborated, FaceError> {
-    let module: Module = parse(src)?;
+    // User identifiers enter the kernel name space ESCAPED (see `escape`): a
+    // name starting with `!` or spelled like a numeral can then never be a
+    // generated name (`!match.N`, `!sel0.C`, `!x.N`, …) or a literal.
+    let module: Module = crate::escape::escape_module(&parse(src)?);
     let mut e = Elab::new(prover)?;
     for item in &module.items {
         e.item(item)?;
@@ -100,23 +103,12 @@ fn check_reserved_name(name: &str) -> Result<(), FaceError> {
             "constant `{name}` is a reserved builtin and cannot be declared or shadowed"
         )));
     }
-    // Not just digit-LEADING. A backtick-quoted identifier takes any characters,
-    // so `\`-3\`` and `\`2.5\`` slipped through — and the kernel's convention is
-    // that a numeral spelling IS that number, so those became literals. Measured:
-    // `const \`-3\`: S` and `const \`-4\`: S` made `not(\`-3\` = \`-4\`)` answer
-    // `unsat` (the same program with ordinary names answers `sat`), and
-    // `const \`-5\`: Int` made `\`-5\` < 100` answer `unsat` for a constant the
-    // user declared opaque.
-    if adsmt_ir::is_numeral_spelling(name) {
-        return Err(FaceError::Unsupported(format!(
-            "identifier `{name}` is spelled like a numeral, which names a literal"
-        )));
-    }
-    if name.starts_with(|c: char| c.is_ascii_digit()) {
-        return Err(FaceError::Unsupported(format!(
-            "identifier `{name}` cannot start with a digit"
-        )));
-    }
+    // A numeral-shaped or `!`-leading identifier is NOT refused: the module
+    // was escaped before elaboration (`crate::escape`), so `` `5` `` arrives as
+    // `!!5` — a name, never the literal `5` (which the kernel mints by
+    // provenance, `Env::is_literal`), and `` `!x.0` `` as `!!!x.0`, never a
+    // generated name. Refusing them would reject Verus/AIR output for nothing.
+    debug_assert!(!adsmt_ir::is_numeral_spelling(name), "unescaped numeral identifier `{name}`");
     Ok(())
 }
 
@@ -143,7 +135,7 @@ struct Elab<'p> {
     /// carrier, failure = build-reject); absent → the structural grant.
     prover: Option<&'p dyn LawProver>,
     /// The field-selector registry (#403): surface field name → the datatype
-    /// plus the CANONICAL positional selector `{ctor}!sel{i}` (the name the
+    /// plus the CANONICAL positional selector `!sel{i}.{ctor}` (the name the
     /// #325 lowering synthesizes into `DatatypeDecl.selectors`, so the
     /// engine's datatype theory reduces its applications). `None` poisons an
     /// AMBIGUOUS field name (declared by more than one constructor) — a call
@@ -459,7 +451,7 @@ impl<'p> Elab<'p> {
                     declare_inductive(&mut self.env, name, Vec::new(), Univ::Type(0), kctors)?;
                     self.grant_eq_data(name)?;
                     for (field, cname, i, kty) in named_fields {
-                        let canonical = format!("{cname}!sel{i}");
+                        let canonical = adsmt_names::selector(&cname, i);
                         if self.env.lookup(&canonical).is_none() {
                             postulate(&mut self.env, &canonical, K::arrow(K::cnst(name), kty))?;
                         }
@@ -519,7 +511,7 @@ impl<'p> Elab<'p> {
                     for (mname, named_fields) in all_named_fields {
                         self.grant_eq_data(&mname)?;
                         for (field, cname, i, kty) in named_fields {
-                            let canonical = format!("{cname}!sel{i}");
+                            let canonical = adsmt_names::selector(&cname, i);
                             if self.env.lookup(&canonical).is_none() {
                                 postulate(&mut self.env, &canonical, K::arrow(K::cnst(&mname), kty))?;
                             }
@@ -1709,7 +1701,7 @@ impl<'p> Elab<'p> {
     /// * nullary `C` ⟶ the bare equality `x = C` (a single licensed atom);
     /// * field-bearing `C` ⟶ the kernel `Match`
     ///   `match x { C(..) => true, _ => false }` — the kernel has NO selector
-    ///   PRIMITIVE (the canonical `{C}!sel{i}` names are opaque postulates,
+    ///   PRIMITIVE (the canonical `!sel{i}.{C}` names are opaque postulates,
     ///   see [`Self::elab_selector`]), so the kernel-native tester is the
     ///   definitional case split;
     ///   its lowering image is exactly the selector-applied shape-equality
@@ -1802,7 +1794,7 @@ impl<'p> Elab<'p> {
     /// selector as constructor-field sugar — this hook connects the two.
     /// `Some(term)` when `name` is the declared field of exactly ONE
     /// constructor: the call rewrites onto the CANONICAL positional selector
-    /// `{ctor}!sel{i}` (postulated `D → fieldTy` at the `data` site — the
+    /// `!sel{i}.{ctor}` (postulated `D → fieldTy` at the `data` site — the
     /// name the #325 lowering emits as a `Const` leaf and the engine's
     /// datatype theory reduces, `sel(C(..a..)) = a_i` congruence-closed
     /// (#330), unconstrained on the other constructors — exactly SMT-LIB

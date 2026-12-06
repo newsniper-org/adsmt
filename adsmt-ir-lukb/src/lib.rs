@@ -84,6 +84,7 @@
 pub mod ast;
 pub mod elab;
 pub mod error;
+mod escape;
 pub mod lexer;
 pub mod parser;
 #[cfg(test)]

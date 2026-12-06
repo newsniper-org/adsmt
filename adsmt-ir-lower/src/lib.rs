@@ -39,4 +39,4 @@ mod error;
 mod lower;
 
 pub use error::LowerError;
-pub use lower::{Lowered, LoweredTriggers, lower, lower_with_triggers};
+pub use lower::{Lowered, LoweredTriggers, lower, lower_with_triggers, lower_with_triggers_from};

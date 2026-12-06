@@ -23,7 +23,7 @@
 use adsmt_core::Term;
 use adsmt_engine::{EngineLawProver, SatResult, Solver};
 use adsmt_ir_lukb::{Confidence, LuKbOutputMode, UnifiedVerdict, elaborate_with_prover};
-use adsmt_ir_lower::lower_with_triggers;
+use adsmt_ir_lower::{lower_with_triggers, lower_with_triggers_from};
 
 
 /// One goal obligation's proof certificate.
@@ -108,9 +108,13 @@ fn solve_collecting(
     // Lower hypotheses + goals to engine HOL (#325). All-or-nothing: an
     // unlowerable construct ⇒ sound `Unknown`. The face's out-of-band trigger
     // map rides along (one kernel-term-keyed map covers both calls).
+    // The goal-side call continues the hypothesis side's fresh-name counter, so
+    // the generated binder names (`!x.N`) are distinct across the whole query.
+    let hyps_lowered = lower_with_triggers(&elab.env, &elab.hypotheses, &elab.triggers);
+    let first_fresh = hyps_lowered.as_ref().map_or(0, |h| h.next_fresh);
     let (hyps, goals) = match (
-        lower_with_triggers(&elab.env, &elab.hypotheses, &elab.triggers),
-        lower_with_triggers(&elab.env, &elab.goals, &elab.triggers),
+        hyps_lowered,
+        lower_with_triggers_from(&elab.env, &elab.goals, &elab.triggers, first_fresh),
     ) {
         (Ok(h), Ok(g)) => (h, g),
         // Unconditional for the same reason as the elaborate failure above,

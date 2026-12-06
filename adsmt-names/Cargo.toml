@@ -1,0 +1,11 @@
+[package]
+name = "adsmt-names"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The one reserved namespace for names adsmt generates internally, and the injective escape for user identifiers"
+
+# Zero dependencies on purpose: every face (adsmt-ir-*) and every engine crate
+# (adsmt-core, adsmt-quant, adsmt-theory, adsmt-engine, adsmt-cert, the native
+# SMT-LIB parser) depends on this, and neither side may pull the other in.
+[dependencies]

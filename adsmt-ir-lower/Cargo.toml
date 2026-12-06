@@ -5,6 +5,7 @@ edition = "2024"
 description = "Lower the typed CIC kernel IR (adsmt-ir) down to the adsmt-core HOL solver term rep"
 
 [dependencies]
+adsmt-names = { path = "../adsmt-names" }
 adsmt-ir = { path = "../adsmt-ir" }
 adsmt-core = { path = "../adsmt-core" }
 adsmt-theory = { path = "../adsmt-theory" }

@@ -25,6 +25,9 @@ fn fold_to(env: &Env, name: impl AsRef<str>) -> Option<Term> {
     let name = name.as_ref();
     match env.lookup(name) {
         Some(Decl { modality: Modality::Def(_), .. }) => None,
+        // A numeral-spelled name that is declared but NOT a minted literal is
+        // someone's constant, not the number the fold computed.
+        Some(_) if crate::check::is_numeral_spelling(name) && !env.is_literal(name) => None,
         _ => Some(Term::cnst(name)),
     }
 }
@@ -51,9 +54,11 @@ fn is_open_const(env: &Env, name: &str) -> bool {
     matches!(env.lookup(name), Some(Decl { modality: Modality::Open, .. }))
 }
 
-fn as_int_literal(t: &Term) -> Option<i128> {
+/// A minted integer literal's value ([`Env::is_literal`] — provenance, not
+/// spelling), or `None`.
+fn as_int_literal(env: &Env, t: &Term) -> Option<i128> {
     match t.kind() {
-        TermKind::Const(s) => s.parse::<i128>().ok(),
+        TermKind::Const(s) if env.is_literal(s) => s.parse::<i128>().ok(),
         _ => None,
     }
 }
@@ -326,7 +331,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                     {
                         let a = whnf(env, &args[1]);
                         let b = whnf(env, &args[2]);
-                        if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
+                        if let (Some(x), Some(y)) = (as_int_literal(env, &a), as_int_literal(env, &b)) {
                             if let Some(k) = fold_to(env, if x == y { "true" } else { "false" }) {
                                 cur = k;
                                 continue;
@@ -341,7 +346,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                     if name == theory::INT_LT && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
-                        if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
+                        if let (Some(x), Some(y)) = (as_int_literal(env, &a), as_int_literal(env, &b)) {
                             if let Some(k) = fold_to(env, if x < y { "true" } else { "false" }) {
                                 cur = k;
                                 continue;
@@ -351,7 +356,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                     if name == theory::INT_LE && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
-                        if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
+                        if let (Some(x), Some(y)) = (as_int_literal(env, &a), as_int_literal(env, &b)) {
                             if let Some(k) = fold_to(env, if x <= y { "true" } else { "false" }) {
                                 cur = k;
                                 continue;
@@ -361,7 +366,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                     if name == theory::INT_GT && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
-                        if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
+                        if let (Some(x), Some(y)) = (as_int_literal(env, &a), as_int_literal(env, &b)) {
                             if let Some(k) = fold_to(env, if x > y { "true" } else { "false" }) {
                                 cur = k;
                                 continue;
@@ -371,7 +376,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                     if name == theory::INT_GE && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
-                        if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
+                        if let (Some(x), Some(y)) = (as_int_literal(env, &a), as_int_literal(env, &b)) {
                             if let Some(k) = fold_to(env, if x >= y { "true" } else { "false" }) {
                                 cur = k;
                                 continue;
@@ -381,7 +386,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                     if name == theory::INT_ADD && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
-                        if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
+                        if let (Some(x), Some(y)) = (as_int_literal(env, &a), as_int_literal(env, &b)) {
                             if let Some(sum) = x.checked_add(y) {
                                 if let Some(k) = fold_to(env, sum.to_string()) {
                                     cur = k;
@@ -393,7 +398,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                     if name == theory::INT_SUB && args.len() == 2 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
                         let b = whnf(env, &args[1]);
-                        if let (Some(x), Some(y)) = (as_int_literal(&a), as_int_literal(&b)) {
+                        if let (Some(x), Some(y)) = (as_int_literal(env, &a), as_int_literal(env, &b)) {
                             if let Some(diff) = x.checked_sub(y) {
                                 if let Some(k) = fold_to(env, diff.to_string()) {
                                     cur = k;
@@ -404,7 +409,7 @@ fn whnf_uncached(env: &Env, t: &Term) -> Term {
                     }
                     if name == theory::INT_NEG && args.len() == 1 && env.is_theory_symbol(name) {
                         let a = whnf(env, &args[0]);
-                        if let Some(x) = as_int_literal(&a) {
+                        if let Some(x) = as_int_literal(env, &a) {
                             if let Some(neg) = x.checked_neg() {
                                 if let Some(k) = fold_to(env, neg.to_string()) {
                                     cur = k;
