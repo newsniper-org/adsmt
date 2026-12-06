@@ -750,8 +750,17 @@ fn check_linarith_provenance(
         let mut a: Vec<(String, Q)> = Vec::new();
         for (n, c) in &b.coeffs {
             let Some(q) = Q::int(i128::from(*c)) else { return Ok(false) };
-            a.push((n.clone(), q));
+            // A name may appear twice (`x − x`, a Fourier–Motzkin self-loop):
+            // its coefficient is the SUM, as `check_farkas` reads it.
+            match a.iter_mut().find(|(m, _)| m == n) {
+                Some((_, e)) => match e.add(q) {
+                    Some(sum) => *e = sum,
+                    None => return Ok(false),
+                },
+                None => a.push((n.clone(), q)),
+            }
         }
+        a.retain(|(_, c)| !c.is_zero());
         let Some(r) = Q::int(i128::from(b.rhs)) else { return Ok(false) };
         let bound = match b.op {
             BoundOp::Le => Lin { coeffs: a, rel: Rel::Le, k: r },
@@ -2491,6 +2500,35 @@ mod tests {
 
 
     // ---- defect P4: invented bounds, forged provenance ----
+
+    /// A bound may name one variable twice (`x − x ≤ 0`, the shape a
+    /// Fourier–Motzkin self-loop produces); its coefficient is the SUM, 0,
+    /// as `check_farkas` reads it. Read as the first coefficient alone, the
+    /// bound became `x ≤ 0`, which the true source `x ≤ x` does not give,
+    /// and a sound certificate was refused.
+    #[test]
+    fn a_bound_naming_a_variable_twice_is_read_with_its_summed_coefficient() {
+        let x = Term::var("x", int_());
+        let n = Term::var("n", int_());
+        let refl = cmp("<=", x.clone(), x.clone());
+        let plus = Term::const_("+", Type::fun(int_(), Type::fun(int_(), int_()).unwrap()).unwrap());
+        let n1 = Term::app(Term::app(plus, n.clone()).unwrap(), num(1, &int_())).unwrap();
+        let gt = cmp(">", n1, n);
+        let bounds = vec![
+            LinearBound { coeffs: vec![("x".into(), 1), ("x".into(), -1)], op: BoundOp::Le, rhs: 0 },
+            LinearBound { coeffs: vec![], op: BoundOp::Le, rhs: -1 },
+        ];
+        let rep = provenance_cert(
+            vec![refl.clone(), Term::mk_not(gt.clone()).unwrap()],
+            bounds,
+            vec![1, 1],
+            vec![("x".into(), x)],
+            vec![Some((refl, true)), Some((gt, false))],
+        )
+        .recheck()
+        .unwrap();
+        assert_eq!(rep.verified_witnesses(), 1, "{rep:?}");
+    }
 
     /// The defect as reported: the step assumes only `x ≥ 0`, and the
     /// witness invents `x ≤ 0, x ≥ 1`, which re-sum to `0 ≤ -1`. Without

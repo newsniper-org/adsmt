@@ -2183,8 +2183,8 @@ fn collect_arith_vars(t: &Term, out: &mut HashMap<String, Term>) {
         match u.kind() {
             TermInner::Var(v) => {
                 let ty = u.type_of().to_string();
-                if ty == "Int" || ty == "Real" {
-                    out.entry(v.name.clone()).or_insert_with(|| u.clone());
+                if (ty == "Int" || ty == "Real") && !out.contains_key(&v.name) {
+                    out.insert(v.name.clone(), u.clone());
                 }
             }
             TermInner::App(f, a) => {

@@ -55,6 +55,11 @@ fn arith(op: &str, a: Term, b: Term) -> Term {
     bin(op, a, b, ty)
 }
 
+fn to_real(t: Term) -> Term {
+    let f = Term::const_("to_real", Type::fun(int_ty(), real_ty()).unwrap());
+    Term::app(f, t).unwrap()
+}
+
 fn not(t: Term) -> Term {
     Term::mk_not(t).unwrap()
 }
@@ -134,6 +139,22 @@ fn cases() -> Vec<(&'static str, Vec<Term>)> {
             ],
         ),
         ("real bounds", vec![cmp("<=", xr.clone(), lit(0, &r)), cmp(">", xr, lit(0, &r))]),
+        // The `Int → Real` transport: `to_real(n) ≤ 2.5` is `n ≤ 2` by
+        // rounding, which the checker re-derives from the decimal.
+        (
+            "to_real comparison",
+            vec![
+                cmp("<=", to_real(x.clone()), Term::const_("2.5", r.clone())),
+                cmp(">=", x.clone(), lit(3, &i)),
+            ],
+        ),
+        (
+            "to_real equality",
+            vec![
+                Term::mk_eq(to_real(x.clone()), Term::const_("2.0", r.clone())).unwrap(),
+                cmp("<=", x.clone(), lit(1, &i)),
+            ],
+        ),
     ]
 }
 
