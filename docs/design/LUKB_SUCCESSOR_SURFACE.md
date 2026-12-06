@@ -1119,19 +1119,15 @@ Also fixed here (pre-existing): the printer wrote `(a = b) = c` as `a = b = c`
 `a ==> b ==> c` (read back right-nested). Both now get parentheses; the corpus
 print/parse round trip, which failed for 209 of 217 files, now holds for all.
 
-## 13. Numeric sorts in arithmetic and application (first version LANDED 2026-11-12; the correction is implemented but NOT committed)
+## 13. Numeric sorts in arithmetic and application (first version LANDED 2026-11-12; the correction LANDED 2026-12-03 in `d3974fba`)
 
-**Status (2026-11-12).** What is committed is the first version (`f311df75`),
-in which `Nat + Nat` has sort `Int`. The corrected rules below are implemented
-in the working tree on top of `8cc91a20` and are **not committed**. That tree
-builds (`cargo build -p adsmtc`), its scoped test suites pass (`adsmt-ir`,
-`adsmt-ir-lukb`, `adsmt-ir-lower`, `adsmt-lukb-driver`, `adsmtc`, `adsmtr`,
-`adsmt-class`, plus the `-- --ignored` pass), and the closure differential
-(`NAT_WNAT_REFINEMENT_COLLAPSE.md` §6) has run against it with no wrong verdict.
-Everything below describes what that working-tree `adsmtc` does. Whoever
-commits it replaces this paragraph with the commit hash.
+***Status (2026-12-06).** The first version (`f311df75`) gave `Nat + Nat` the
+sort `Int`; that rule was wrong and the corrected rules below were committed in
+`d3974fba` (2026-12-03). Its scoped suites and the closure differential
+(`NAT_WNAT_REFINEMENT_COLLAPSE.md` §6) ran with no wrong verdict. Everything
+below describes the committed `adsmtc`.
 
-Before this, the elaborator inserted an injection only where two operands of
+efore this, the elaborator inserted an injection only where two operands of
 different numeric sorts met. Two operands of the same narrow sort were left
 alone, and an argument was never injected, so the §7.2 statement did not
 elaborate as written:
