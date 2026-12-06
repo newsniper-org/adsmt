@@ -25,38 +25,38 @@ use crate::error::FaceError;
 pub(crate) const INT: &str = "Int";
 
 /// The face-internal `false` proposition (the integrity-constraint conclusion).
-const FALSE: &str = "#false";
+const FALSE: &str = "!false";
 
-/// The face-internal **negation-as-failure** wrapper (`#not : Prop → Prop`,
-/// `open`). The kernel type-checks `#not (p t)` as a `Prop`; [`crate::solve`]
+/// The face-internal **negation-as-failure** wrapper (`!not : Prop → Prop`,
+/// `open`). The kernel type-checks `!not (p t)` as a `Prop`; [`crate::solve`]
 /// interprets it as "the atom is not in the (lower-stratum) model".
-const NOT: &str = "#not";
+const NOT: &str = "!not";
 
 /// The internal kernel name of a comparison operator (an `open` `Int→Int→Prop`).
 pub(crate) fn cmp_sym(op: CmpOp) -> &'static str {
     match op {
-        CmpOp::Lt => "#int.lt",
-        CmpOp::Le => "#int.le",
-        CmpOp::Eq => "#int.eq",
-        CmpOp::Ne => "#int.ne",
-        CmpOp::Gt => "#int.gt",
-        CmpOp::Ge => "#int.ge",
+        CmpOp::Lt => "!int.lt",
+        CmpOp::Le => "!int.le",
+        CmpOp::Eq => "!int.eq",
+        CmpOp::Ne => "!int.ne",
+        CmpOp::Gt => "!int.gt",
+        CmpOp::Ge => "!int.ge",
     }
 }
 
-const ARITH: [&str; 3] = ["#int.add", "#int.sub", "#int.mul"];
+const ARITH: [&str; 3] = ["!int.add", "!int.sub", "!int.mul"];
 const CMPS: [CmpOp; 6] = [CmpOp::Lt, CmpOp::Le, CmpOp::Eq, CmpOp::Ne, CmpOp::Gt, CmpOp::Ge];
 
 /// The internal kernel name of a non-`Int` sort's structural **equality** symbol
-/// (`#eq.S : S → S → Prop`, `open`).
+/// (`!eq.S : S → S → Prop`, `open`).
 pub(crate) fn eq_sym_name(sort: &str) -> String {
-    format!("#eq.{sort}")
+    format!("!eq.{sort}")
 }
 
 /// The internal kernel name of a non-`Int` sort's structural **disequality**
-/// symbol (`#ne.S : S → S → Prop`, `open`).
+/// symbol (`!ne.S : S → S → Prop`, `open`).
 pub(crate) fn ne_sym_name(sort: &str) -> String {
-    format!("#ne.{sort}")
+    format!("!ne.{sort}")
 }
 
 /// A human-readable operator spelling, for error messages.
@@ -215,7 +215,7 @@ impl Elaborator {
         for a in ARITH {
             postulate(&mut env, a, i_i_i())?;
         }
-        // a `false` for the integrity-constraint carrier `∀X⃗. B → #false`.
+        // a `false` for the integrity-constraint carrier `∀X⃗. B → !false`.
         postulate(&mut env, FALSE, Term::prop())?;
         // the negation-as-failure wrapper for `not p` body literals (L2).
         postulate(&mut env, NOT, Term::arrow(Term::prop(), Term::prop()))?;
@@ -751,7 +751,7 @@ impl Elaborator {
     }
 
     /// Postulate (idempotently) the `open` structural equality / disequality
-    /// symbols `#eq.S` / `#ne.S : S → S → Prop` for a non-`Int` sort `S` — the
+    /// symbols `!eq.S` / `!ne.S : S → S → Prop` for a non-`Int` sort `S` — the
     /// kernel type-checks them; [`crate::solve`] evaluates them structurally on
     /// ground terms (canonical-rendering equality = EUF on the finite universe).
     fn ensure_eq_sym(&mut self, sort: &str) -> Result<(), FaceError> {
@@ -793,14 +793,14 @@ impl Elaborator {
 
     /// An **integrity constraint** `:- B`: validate the body (variable sorts via
     /// patterns, theory-atom binding, constant auto-declaration) and kernel-check
-    /// the closed `Prop` `∀X⃗. b₁ → … → bₙ → #false` (the negative carrier).
+    /// the closed `Prop` `∀X⃗. b₁ → … → bₙ → !false` (the negative carrier).
     fn check_constraint(&mut self, body: &[Literal]) -> Result<(), FaceError> {
         self.check_constraint_body(body)
     }
 
     /// The body-validation shared by an integrity constraint (`:- B`) and a
     /// **weak** constraint (`:~ B. [w@l]`, L5 first slice): both are, at the
-    /// kernel level, the SAME `∀X⃗. b₁ → … → bₙ → #false` carrier (safety,
+    /// kernel level, the SAME `∀X⃗. b₁ → … → bₙ → !false` carrier (safety,
     /// scoping, and theory-atom binding are identical — a weak constraint only
     /// differs in what the *solver* does once the body is found to hold: an
     /// integrity constraint kills the answer set, a weak constraint costs its
@@ -837,8 +837,8 @@ impl Elaborator {
     }
 
     /// The kernel term of a comparison: the operator symbol — an `Int`
-    /// comparison `#int.*`, or the operand sort's structural equality
-    /// `#eq.S`/`#ne.S` — applied to the two operand terms.
+    /// comparison `!int.*`, or the operand sort's structural equality
+    /// `!eq.S`/`!ne.S` — applied to the two operand terms.
     fn theory_term(&self, th: &Theory, vars: &[(String, String)], k: usize) -> Term {
         let lhs = self.expr_term(&th.lhs, vars, k);
         let rhs = self.expr_term(&th.rhs, vars, k);
