@@ -98,3 +98,35 @@ fn distinct_applications_are_not_merged() {
         TriState::Unsat
     );
 }
+
+// Matching modulo linear arithmetic (tier 1b). Canonicalisation reorders
+// sums, so `g(v1 + g(m))` no longer matches the ground `g(n + g(g(m)) + g(m))`
+// syntactically; without a witness the loop's "no new instances ⇒ sat" made
+// the first of these a wrong `sat` (found by finite_quant_gen.py, fq3
+// intuf-0282, which main answered correctly).
+
+#[test]
+fn witness_recovered_modulo_arithmetic_in_a_disjunction() {
+    assert_eq!(
+        verdict(
+            "fn g(x: Int): Int\nconst n: Int\nconst m: Int\n\
+             goal: ((g(m) = g(g(n + g(g(m)) + m))) or (g(n + g(g(m)) + g(m)) = g(m + n))) \
+             ==> (exists v1: Int. ((g(m) = g(g(v1 + m))) or (g(v1 + g(m)) = g(m + n))))\n"
+        ),
+        TriState::Unsat
+    );
+}
+
+#[test]
+fn witness_recovered_modulo_arithmetic() {
+    let src = |goal: &str| {
+        format!("fn g(x: Int): Int\nfn q(x: Int): Bool\nconst n: Int\nconst m: Int\ngoal: {goal}\n")
+    };
+    for goal in [
+        "q(n + g(m) + m) ==> (exists v1: Int. q(v1 + m))",
+        "q(g(n + g(g(m)) + m)) ==> (exists v1: Int. q(g(v1 + m)))",
+        "q(m - n) ==> (exists v1: Int. q(m - v1))",
+    ] {
+        assert_eq!(verdict(&src(goal)), TriState::Unsat, "{goal}");
+    }
+}

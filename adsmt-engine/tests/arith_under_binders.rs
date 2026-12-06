@@ -108,3 +108,21 @@ fn folded_reflexive_equations_under_a_binder() {
     let r = s.check_sat();
     assert!(matches!(r, SatResult::Unsat { .. }), "valid goal, got {r:?}");
 }
+
+/// Tier 1b: `q(g(m) + m + n) ∧ ∀v. ¬q(v + m)` is refuted at `v := g(m) + n`,
+/// which no syntactic match finds once both sums are canonicalised.
+#[test]
+fn instance_found_modulo_linear_arithmetic() {
+    let g = fun1("g");
+    let q = Term::const_("q", Type::fun(int_ty(), Type::bool_()).unwrap());
+    let n = Term::var("n", int_ty());
+    let m = Term::var("m", int_ty());
+    let (v, vt) = bound("v");
+    let mut s = Solver::new();
+    s.assert(app(&q, op("+", op("+", n, app(&g, m.clone())), m.clone())));
+    s.assert(
+        Term::mk_forall(v, Term::mk_not(app(&q, op("+", vt, m))).unwrap()).unwrap(),
+    );
+    let r = s.check_sat();
+    assert!(matches!(r, SatResult::Unsat { .. }), "got {r:?}");
+}

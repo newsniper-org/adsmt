@@ -2297,6 +2297,22 @@ impl Solver {
                         for inst in crate::quant::instantiate_one(var, body, &universe) {
                             instantiations.insert(self.normalize_instance(&inst));
                         }
+                        // Tier 1b: E-matching MODULO linear arithmetic, when
+                        // the syntactic match found nothing new. The assert
+                        // path canonicalises integer sums, which reorders
+                        // them: `g(v + m)` no longer matches the ground
+                        // `g((g(m) + m) + n)` syntactically, although
+                        // `v := g(m) + n` is exactly the witness. Losing it
+                        // is not just incompleteness — the loop's "no new
+                        // instances ⇒ sat" is not a model check, so a lost
+                        // witness can turn into a wrong `sat` (measured).
+                        let after_tier1 = instantiations.len();
+                        if after_tier1 == before_tier1 {
+                            for inst in self.arith_match_instances(var, body, &universe) {
+                                instantiations.insert(inst);
+                            }
+                        }
+                        let arith_added = instantiations.len() - after_tier1;
                         // Tier 2: conflict-based — pick instantiations
                         // that directly contradict an existing negative
                         // ground assertion.
@@ -2306,8 +2322,9 @@ impl Solver {
                         // Tier 3: bounded enumeration. Fires only when
                         // Tier 1 and Tier 2 produced nothing new for
                         // this quantifier — keeps universe-wide blowup
-                        // off the hot path.
-                        if instantiations.len() == before_tier1 {
+                        // off the hot path. (Tier 1b's instances do not
+                        // count: they are added on top, never instead.)
+                        if instantiations.len() - arith_added == before_tier1 {
                             for inst in adsmt_quant::enumerate::enumerate(
                                 var,
                                 body,
@@ -2447,6 +2464,84 @@ impl Solver {
             }
         }
         Some(())
+    }
+
+    /// Tier 1b — instances of `∀var:Int. body` found by matching MODULO
+    /// linear integer arithmetic.
+    ///
+    /// For every application `h(…, a, …)` in `body` whose head is an
+    /// uninterpreted symbol and whose `i`-th argument `a` is an integer sum
+    /// in which `var` occurs once, with coefficient `±1`, at top level
+    /// (`a = c·var + rest`, `var ∉ rest`), and every ground universe term
+    /// `h(…, b, …)` with the same head and arity: `var := c·(b − rest)`,
+    /// which makes the two arguments equal. Computed as the canonical form of
+    /// `c·(b − a) + var`, then occurs-checked. Any instantiation of a
+    /// universal is a sound consequence, so this can only help find an
+    /// existing `unsat`. Capped at [`adsmt_quant::enumerate::DEFAULT_TIER3_BUDGET`].
+    fn arith_match_instances(
+        &self,
+        var: &adsmt_core::Var,
+        body: &Term,
+        universe: &adsmt_quant::ematch::TermUniverse,
+    ) -> Vec<Term> {
+        let int_ty = adsmt_core::Type::const_("Int", adsmt_core::Kind::Type);
+        if var.ty != int_ty {
+            return Vec::new();
+        }
+        let var_t = Term::Var(std::sync::Arc::new(var.clone()));
+        // (head, arity, arg index, arg, coefficient of var)
+        let mut sites: Vec<(Term, usize, usize, Term, i128)> = Vec::new();
+        collect_arith_sites(body, var, &var_t, &int_ty, &mut sites);
+        if sites.is_empty() {
+            return Vec::new();
+        }
+        let op = |name: &str, a: Term, b: Term| -> Option<Term> {
+            let ft = adsmt_core::Type::fun(
+                int_ty.clone(),
+                adsmt_core::Type::fun(int_ty.clone(), int_ty.clone()).ok()?,
+            )
+            .ok()?;
+            Term::app(Term::app(Term::const_(name, ft), a).ok()?, b).ok()
+        };
+        let v_arc = std::sync::Arc::new(var.clone());
+        let mut values: IndexSet<Term> = IndexSet::new();
+        let mut out = Vec::new();
+        for u in universe.iter() {
+            let Some((uhead, uargs)) = decompose_uninterpreted_app(u) else { continue };
+            for (head, arity, idx, arg, c) in &sites {
+                if uhead != *head || uargs.len() != *arity {
+                    continue;
+                }
+                let b = &uargs[*idx];
+                if b.type_of() != int_ty {
+                    continue;
+                }
+                // c·(b − a) + var  ==  c·(b − rest)  since  a = c·var + rest, c = ±1.
+                let Some(diff) = op("-", b.clone(), arg.clone()) else { continue };
+                let scaled = if *c == 1 {
+                    diff
+                } else {
+                    let Some(t) = op("*", Term::const_("int:-1", int_ty.clone()), diff) else {
+                        continue;
+                    };
+                    t
+                };
+                let Some(raw) = op("+", scaled, var_t.clone()) else { continue };
+                let value = Self::normalize_arith(&raw);
+                if occurs_free(&value, var) || !values.insert(value.clone()) {
+                    continue;
+                }
+                let mut sigma = indexmap::IndexMap::new();
+                sigma.insert(v_arc.clone(), value);
+                if let Ok(inst) = body.subst(&sigma) {
+                    out.push(self.normalize_instance(&inst));
+                    if out.len() >= adsmt_quant::enumerate::DEFAULT_TIER3_BUDGET {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Before a `sat` is concluded: add the exhaustiveness lemma
@@ -3508,6 +3603,88 @@ fn collect_forced_literals(term: &Term, polarity: bool, out: &mut Vec<(Term, boo
 /// rc.30 (Y4) — decompose `App(App(…Const(name), a₁)…, aₙ)` into
 /// `(name, [a₁, …, aₙ])`; a bare `Const(name)` yields `(name, [])`.
 /// `None` for any other head shape.
+/// Does `v` occur free in `t`?
+fn occurs_free(t: &Term, v: &adsmt_core::Var) -> bool {
+    match t.kind() {
+        TermInner::Var(x) => **x == *v,
+        TermInner::Const(_) => false,
+        TermInner::App(f, x) => occurs_free(f, v) || occurs_free(x, v),
+        TermInner::Lam(b, body) => **b != *v && occurs_free(body, v),
+    }
+}
+
+/// `h a₁ … aₙ` (n ≥ 1) with `h` an UNINTERPRETED symbol — a constant that is
+/// not a built-in operator, or a free variable (the lu-kb lowering spells a
+/// declared `fn` as a variable) — as `(h, [a₁ … aₙ])`.
+fn decompose_uninterpreted_app(t: &Term) -> Option<(Term, Vec<Term>)> {
+    let mut args: Vec<Term> = Vec::new();
+    let mut cur = t.clone();
+    while let TermInner::App(f, x) = cur.kind() {
+        args.push(x.clone());
+        let f = f.clone();
+        cur = f;
+    }
+    if args.is_empty() {
+        return None;
+    }
+    match cur.kind() {
+        TermInner::Const(c) if !is_interpreted_head(&c.name) => {}
+        TermInner::Var(_) => {}
+        _ => return None,
+    }
+    args.reverse();
+    Some((cur, args))
+}
+
+/// Symbols that are interpreted, never a site for [`Solver::arith_match_instances`].
+fn is_interpreted_head(name: &str) -> bool {
+    matches!(
+        name,
+        "+" | "-" | "*" | "/" | "div" | "mod" | "abs" | "=" | "<=" | "<" | ">=" | ">"
+            | "and" | "or" | "not" | "=>" | "ite" | "forall" | "exists" | "to_real"
+            | "to_int" | "is_int"
+    )
+}
+
+/// The pattern sites of tier 1b: `(head, arity, arg index, arg, coeff)` for
+/// every uninterpreted application in `t` (outside a binder that shadows
+/// `var`) with an integer argument linear in `var` with coefficient ±1, `var`
+/// not occurring inside any other atom of that argument.
+fn collect_arith_sites(
+    t: &Term,
+    var: &adsmt_core::Var,
+    var_t: &Term,
+    int_ty: &adsmt_core::Type,
+    out: &mut Vec<(Term, usize, usize, Term, i128)>,
+) {
+    match t.kind() {
+        TermInner::Lam(b, body) => {
+            if **b != *var {
+                collect_arith_sites(body, var, var_t, int_ty, out);
+            }
+        }
+        TermInner::App(f, x) => {
+            if let Some((head, args)) = decompose_uninterpreted_app(t)
+                && !occurs_free(&head, var)
+            {
+                for (i, a) in args.iter().enumerate() {
+                    if a.type_of() != *int_ty || !occurs_free(a, var) {
+                        continue;
+                    }
+                    if let Some(c) = adsmt_theory::arith::int_linear_coefficient(a, var_t)
+                        && (c == 1 || c == -1)
+                    {
+                        out.push((head.clone(), args.len(), i, a.clone(), c));
+                    }
+                }
+            }
+            collect_arith_sites(f, var, var_t, int_ty, out);
+            collect_arith_sites(x, var, var_t, int_ty, out);
+        }
+        _ => {}
+    }
+}
+
 /// Collect the sub-terms of `t` that lie OUTSIDE every binder — the ground
 /// terms an assertion actually mentions. A term under a `λ` may contain the
 /// bound variable; it becomes ground (and is collected) once instantiated.

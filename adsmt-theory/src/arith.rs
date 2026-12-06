@@ -1550,6 +1550,40 @@ pub fn canonical_linear_int_atoms(
     })
 }
 
+/// The coefficient of `atom` in the integer term `t`, read as a linear sum
+/// over opaque atoms (the decomposition [`canonical_linear_int_atoms`] uses,
+/// atoms taken as they are). `Some(0)` if `atom` is not one of the summands.
+/// `None` if `t` is not `Int`, overflows, or `atom` also occurs INSIDE some
+/// other atom (then `t` is not linear in it).
+pub fn int_linear_coefficient(t: &Term, atom: &Term) -> Option<i128> {
+    let ty = t.type_of();
+    if ty != adsmt_core::Type::const_("Int", adsmt_core::Kind::Type) {
+        return None;
+    }
+    let mut atoms: BTreeMap<String, (Term, i128)> = BTreeMap::new();
+    lin_atoms(t, 1, &ty, &mut atoms, &mut |a: &Term| a.clone())?;
+    let mut coeff = 0i128;
+    for (a, c) in atoms.values() {
+        if a == atom {
+            coeff = *c;
+        } else if contains_subterm(a, atom) {
+            return None;
+        }
+    }
+    Some(coeff)
+}
+
+fn contains_subterm(t: &Term, sub: &Term) -> bool {
+    if t == sub {
+        return true;
+    }
+    match t.kind() {
+        TermInner::App(f, x) => contains_subterm(f, sub) || contains_subterm(x, sub),
+        TermInner::Lam(_, b) => contains_subterm(b, sub),
+        _ => false,
+    }
+}
+
 /// Is `t` headed by an operator [`canonical_linear_int_atoms`] interprets?
 fn is_int_arith_head(t: &Term) -> bool {
     if let TermInner::App(h, _) = t.kind()
